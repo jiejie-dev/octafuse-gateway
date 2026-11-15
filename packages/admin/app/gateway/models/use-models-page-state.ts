@@ -3,17 +3,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { parseModelModalitiesJson } from '@octafuse/core/db/model-modalities';
+import { resolveModelKind } from '@octafuse/core/db/model-kind';
+import { modelLifecycleMatchesFilter } from '@/lib/model-lifecycle';
 import {
-	isAudioModel,
-	isImageGenerationModel,
-	isTextLlmModel,
-	parseModelModalitiesJson,
-} from '@octafuse/core/db/model-modalities';
-import {
+	createDefaultAudioCharacterPricingDraft,
 	createDefaultAudioPricingDraft,
 	createDefaultAudioTokenPricingDraft,
 	createDefaultImagePerImageDraft,
+	createDefaultEmbeddingTierRow,
 	createDefaultImageTokenTierRow,
+	imagePricingRowsForMode,
 	createDefaultNewModelTierRow,
 	draftRowsHaveImageTokenPrices,
 	draftRowsLookLikeImageOnly,
@@ -27,8 +27,13 @@ import {
 	type ImagePricingDraftState,
 	type PricingTierDraftRow,
 } from '@/lib/pricing-tiers-draft';
-import { getModelVendorLabel, normalizeModelVendorInput } from '@/lib/model-vendor';
+import {
+	getModelVendorLabel,
+	normalizeModelVendorInput,
+} from '@/lib/model-vendor';
 import { useFeedback } from '@/components/feedback';
+import { emptyModelKindCounts } from '@/lib/invoke-kind';
+import type { ModelSyncReport } from '@/lib/model-sync-diff';
 import { useBillingCurrency } from '@/lib/use-billing-currency';
 import { useReplaceListPageQuery } from '@/lib/use-replace-list-query';
 import {
@@ -44,18 +49,26 @@ import {
 	formatMetadataForEditor,
 	groupModelsByVendor,
 	parseVendorFilterParam,
+	modelMatchesSearch,
+	parseMetadataForSave,
 } from './model-utils';
 import {
 	ALL_VENDORS_KEY,
 	DEFAULT_KIND_FILTER,
+	DEFAULT_IMPORT_LIFECYCLE_FILTER,
+	DEFAULT_MODEL_LIFECYCLE_FILTER,
 	DEFAULT_MODEL_LIST_KIND_FILTER,
-	EMPTY_AUDIO_MODEL_FORM,
+	EMPTY_ASR_MODEL_FORM,
+	EMPTY_TTS_MODEL_FORM,
+	EMPTY_EMBEDDING_MODEL_FORM,
 	EMPTY_IMAGE_MODEL_FORM,
 	EMPTY_MODEL_FORM,
+	parseModelLifecycleFilterParam,
 	parseModelListKindFilterParam,
 	type ModelFormData,
 	type ModelFormKind,
 	type ModelKindFilter,
+	type ModelLifecycleFilter,
 	type ModelListKindFilter,
 	type ModelListItem,
 	type PresetCatalogRow,
@@ -72,37 +85,70 @@ export function useModelsPageState() {
 	const pathname = usePathname();
 	const editDeepLinkHandledRef = useRef<string | null>(null);
 	const editLoadGenRef = useRef(0);
-	const [models, setModels] = useState<ModelListItem[]>([]);
+	const [rawModels, setModels] = useState<ModelListItem[]>([]);
+	/** 管理员手动「检查官方更新」的结果；null = 还没检查过。 */
+	const [officialReport, setOfficialReport] = useState<ModelSyncReport | null>(
+		null
+	);
+	// 差异只在手动检查后才有；把结果合并到卡片，供更新图标使用。
+	const models = useMemo(() => {
+		if (!officialReport) return rawModels;
+		const counts = new Map<string, number>();
+		for (const group of officialReport.groups) {
+			for (const entry of group.models)
+				counts.set(entry.model_id, entry.fields.length);
+		}
+		return rawModels.map((model) => ({
+			...model,
+			official_update_count: counts.get(model.id) ?? 0,
+		}));
+	}, [rawModels, officialReport]);
+
+	const [modelSearch, setModelSearch] = useState('');
 	const [selectedVendor, setSelectedVendor] = useState(ALL_VENDORS_KEY);
-	const [selectedKind, setSelectedKind] = useState<ModelListKindFilter>(DEFAULT_MODEL_LIST_KIND_FILTER);
+	const [selectedKind, setSelectedKind] = useState<ModelListKindFilter>(
+		DEFAULT_MODEL_LIST_KIND_FILTER
+	);
+	const [selectedLifecycle, setSelectedLifecycle] =
+		useState<ModelLifecycleFilter>(DEFAULT_MODEL_LIFECYCLE_FILTER);
 	const [isLoading, setIsLoading] = useState(true);
 	const [showModal, setShowModal] = useState(false);
 	const [editingModel, setEditingModel] = useState<ModelListItem | null>(null);
-	const [duplicateSourceModelId, setDuplicateSourceModelId] = useState<string | null>(null);
+	const [duplicateSourceModelId, setDuplicateSourceModelId] = useState<
+		string | null
+	>(null);
 	const [formData, setFormData] = useState<ModelFormData>(EMPTY_MODEL_FORM);
 	const [formKind, setFormKind] = useState<ModelFormKind>('llm');
-	const [pricingTierRows, setPricingTierRows] = useState<PricingTierDraftRow[]>([]);
-	const [catalogScheduleWindows, setCatalogScheduleWindows] = useState<CatalogScheduleFormWindow[]>(
+	const [pricingTierRows, setPricingTierRows] = useState<PricingTierDraftRow[]>(
 		[]
 	);
-	const [imageBillingMode, setImageBillingMode] = useState<ImageBillingModeDraft>('token');
-	const [imagePerImageDraft, setImagePerImageDraft] = useState<ImagePerImageDraft>(
-		createDefaultImagePerImageDraft()
-	);
-	const [audioPricingDraft, setAudioPricingDraft] = useState<AudioPricingDraftState>(
-		createDefaultAudioPricingDraft()
-	);
+	const [catalogScheduleWindows, setCatalogScheduleWindows] = useState<
+		CatalogScheduleFormWindow[]
+	>([]);
+	const [imageBillingMode, setImageBillingMode] =
+		useState<ImageBillingModeDraft>('token');
+	const [imagePerImageDraft, setImagePerImageDraft] =
+		useState<ImagePerImageDraft>(createDefaultImagePerImageDraft());
+	const [audioPricingDraft, setAudioPricingDraft] =
+		useState<AudioPricingDraftState>(createDefaultAudioPricingDraft());
 	const [tagInput, setTagInput] = useState('');
 	const [saveError, setSaveError] = useState('');
 	const [isSaving, setIsSaving] = useState(false);
 	const [isDeleting, setIsDeleting] = useState(false);
 	const [showImportCatalogModal, setShowImportCatalogModal] = useState(false);
-	const [importCatalogRows, setImportCatalogRows] = useState<PresetCatalogRow[]>([]);
+	const [importCatalogRows, setImportCatalogRows] = useState<
+		PresetCatalogRow[]
+	>([]);
 	const [importCatalogLoading, setImportCatalogLoading] = useState(false);
 	const [importCatalogError, setImportCatalogError] = useState('');
-	const [importSelected, setImportSelected] = useState<Record<string, boolean>>({});
+	const [importSelected, setImportSelected] = useState<Record<string, boolean>>(
+		{}
+	);
 	const [importCatalogSearch, setImportCatalogSearch] = useState('');
-	const [importCatalogKind, setImportCatalogKind] = useState<ModelKindFilter>(DEFAULT_KIND_FILTER);
+	const [importCatalogKind, setImportCatalogKind] =
+		useState<ModelKindFilter>(DEFAULT_KIND_FILTER);
+	const [importCatalogLifecycle, setImportCatalogLifecycle] =
+		useState<ModelLifecycleFilter>(DEFAULT_IMPORT_LIFECYCLE_FILTER);
 	const [importSubmitting, setImportSubmitting] = useState(false);
 	const { currency: billingCurrency } = useBillingCurrency();
 
@@ -111,28 +157,45 @@ export function useModelsPageState() {
 		[importSelected]
 	);
 
-	const existingModelIds = useMemo(() => new Set(models.map((m) => m.id)), [models]);
+	const existingModelIds = useMemo(
+		() => new Set(models.map((m) => m.id)),
+		[models]
+	);
 
 	const importableCatalogCount = useMemo(
 		() => importCatalogRows.filter((r) => !existingModelIds.has(r.id)).length,
 		[importCatalogRows, existingModelIds]
 	);
 
-	const importCatalogKindCounts = useMemo(() => {
-		let llm = 0;
-		let image = 0;
-		let audio = 0;
+	const lifecycleScopedImportRows = useMemo(
+		() =>
+			importCatalogRows.filter((row) =>
+				modelLifecycleMatchesFilter(row.retired, importCatalogLifecycle)
+			),
+		[importCatalogRows, importCatalogLifecycle]
+	);
+
+	const importCatalogLifecycleCounts = useMemo(() => {
+		const counts = { all: importCatalogRows.length, active: 0, retired: 0 };
 		for (const row of importCatalogRows) {
-			if (row.kind === 'image') image += 1;
-			else if (row.kind === 'audio') audio += 1;
-			else llm += 1;
+			counts[
+				modelLifecycleMatchesFilter(row.retired, 'retired')
+					? 'retired'
+					: 'active'
+			] += 1;
 		}
-		return { llm, image, audio };
+		return counts;
 	}, [importCatalogRows]);
+
+	const importCatalogKindCounts = useMemo(() => {
+		const counts = emptyModelKindCounts();
+		for (const row of lifecycleScopedImportRows) counts[row.kind] += 1;
+		return counts;
+	}, [lifecycleScopedImportRows]);
 
 	const filteredImportCatalogRows = useMemo(() => {
 		const query = importCatalogSearch.trim().toLowerCase();
-		return importCatalogRows.filter((row) => {
+		return lifecycleScopedImportRows.filter((row) => {
 			if (row.kind !== importCatalogKind) return false;
 			if (!query) return true;
 			const id = row.id.toLowerCase();
@@ -142,60 +205,82 @@ export function useModelsPageState() {
 				row.description ?? '',
 				row.i18n?.en ?? '',
 				row.i18n?.zh ?? '',
+				row.i18n?.ja ?? '',
+				row.i18n?.ko ?? '',
 			]
 				.join(' ')
 				.toLowerCase();
-			return id.includes(query) || name.includes(query) || vendor.includes(query) || description.includes(query);
+			return (
+				id.includes(query) ||
+				name.includes(query) ||
+				vendor.includes(query) ||
+				description.includes(query)
+			);
 		});
-	}, [importCatalogSearch, importCatalogKind, importCatalogRows]);
+	}, [importCatalogSearch, importCatalogKind, lifecycleScopedImportRows]);
+
+	const lifecycleFilteredModels = useMemo(
+		() =>
+			models.filter((m) =>
+				modelLifecycleMatchesFilter(m.retired_at, selectedLifecycle)
+			),
+		[models, selectedLifecycle]
+	);
+
+	const lifecycleCounts = useMemo(() => {
+		const counts = { active: 0, retired: 0 };
+		for (const m of models) {
+			counts[
+				modelLifecycleMatchesFilter(m.retired_at, 'retired')
+					? 'retired'
+					: 'active'
+			] += 1;
+		}
+		return counts;
+	}, [models]);
 
 	const kindFilteredModels = useMemo(() => {
-		if (selectedKind === 'all') return models;
-		if (selectedKind === 'image') {
-			return models.filter((m) => isImageGenerationModel(m));
-		}
-		if (selectedKind === 'audio') {
-			return models.filter((m) => isAudioModel(m));
-		}
-		return models.filter((m) => isTextLlmModel(m));
-	}, [models, selectedKind]);
+		if (selectedKind === 'all') return lifecycleFilteredModels;
+		return lifecycleFilteredModels.filter(
+			(m) => resolveModelKind(m) === selectedKind
+		);
+	}, [lifecycleFilteredModels, selectedKind]);
 
 	const modelsByVendor = useMemo(
 		() => groupModelsByVendor(kindFilteredModels),
 		[kindFilteredModels]
 	);
 
-	const vendorKeys = useMemo(() => modelsByVendor.map(([key]) => key), [modelsByVendor]);
+	const vendorKeys = useMemo(
+		() => modelsByVendor.map(([key]) => key),
+		[modelsByVendor]
+	);
 
 	const kindCounts = useMemo(() => {
-		let llm = 0;
-		let image = 0;
-		let audio = 0;
-		for (const m of models) {
-			if (isImageGenerationModel(m)) image += 1;
-			else if (isAudioModel(m)) audio += 1;
-			else llm += 1;
-		}
-		return { llm, image, audio };
-	}, [models]);
+		const counts = emptyModelKindCounts();
+		for (const m of lifecycleFilteredModels) counts[resolveModelKind(m)] += 1;
+		return counts;
+	}, [lifecycleFilteredModels]);
 
 	const selectedVendorItems = useMemo(() => {
 		if (selectedVendor === ALL_VENDORS_KEY) {
-			return modelsByVendor.flatMap(([, items]) => items);
+			return modelsByVendor
+				.flatMap(([, items]) => items)
+				.filter((model) => modelMatchesSearch(model, modelSearch));
 		}
 		const entry = modelsByVendor.find(([key]) => key === selectedVendor);
-		return entry?.[1] ?? [];
-	}, [modelsByVendor, selectedVendor]);
+		return (entry?.[1] ?? []).filter((model) =>
+			modelMatchesSearch(model, modelSearch)
+		);
+	}, [modelsByVendor, selectedVendor, modelSearch]);
 
 	useEffect(() => {
-		const vendorParam = searchParams.get('vendor');
-		if (vendorParam !== null) {
-			setSelectedVendor(parseVendorFilterParam(vendorParam));
-		}
-		const kindParam = searchParams.get('kind');
-		if (kindParam !== null) {
-			setSelectedKind(parseModelListKindFilterParam(kindParam));
-		}
+		setModelSearch(searchParams.get('q') ?? '');
+		setSelectedVendor(parseVendorFilterParam(searchParams.get('vendor')));
+		setSelectedKind(parseModelListKindFilterParam(searchParams.get('kind')));
+		setSelectedLifecycle(
+			parseModelLifecycleFilterParam(searchParams.get('lifecycle'))
+		);
 	}, [searchParams]);
 
 	useEffect(() => {
@@ -215,10 +300,25 @@ export function useModelsPageState() {
 
 	useReplaceListPageQuery(() => {
 		const params = new URLSearchParams();
+		if (modelSearch.trim()) params.set('q', modelSearch);
+		const editId = searchParams.get('edit');
+		if (editId && editDeepLinkHandledRef.current !== editId)
+			params.set('edit', editId);
 		if (selectedVendor) params.set('vendor', selectedVendor);
 		params.set('kind', selectedKind);
+		if (selectedLifecycle !== DEFAULT_MODEL_LIFECYCLE_FILTER)
+			params.set('lifecycle', selectedLifecycle);
 		return params;
-	}, [selectedVendor, selectedKind]);
+	}, [selectedVendor, selectedKind, selectedLifecycle, modelSearch]);
+
+	/** 不切换整页 loading 的静默刷新（同步面板应用后用，避免面板被卸载）。 */
+	const reloadModelsQuietly = useCallback(async () => {
+		try {
+			setModels(await fetchModelsList());
+		} catch (error) {
+			console.error('Fetch models error:', error);
+		}
+	}, []);
 
 	const refreshModels = useCallback(async () => {
 		try {
@@ -261,7 +361,9 @@ export function useModelsPageState() {
 			setImportSelected({});
 		} catch (e) {
 			console.error('Load import catalog error:', e);
-			setImportCatalogError(e instanceof Error ? e.message : 'Failed to load catalog');
+			setImportCatalogError(
+				e instanceof Error ? e.message : 'Failed to load catalog'
+			);
 			setImportCatalogRows([]);
 		} finally {
 			setImportCatalogLoading(false);
@@ -272,25 +374,36 @@ export function useModelsPageState() {
 		setShowImportCatalogModal(true);
 		setImportCatalogError('');
 		setImportCatalogSearch('');
+		setImportCatalogLifecycle(DEFAULT_IMPORT_LIFECYCLE_FILTER);
 		// 导入表格按单一类型显示对应计费列；模型目录选“全部”时从 LLM 目录开始。
-		setImportCatalogKind(selectedKind === 'all' ? DEFAULT_KIND_FILTER : selectedKind);
+		setImportCatalogKind(
+			selectedKind === 'all' ? DEFAULT_KIND_FILTER : selectedKind
+		);
 		setImportSelected({});
 		void loadImportCatalog();
 	}, [loadImportCatalog, selectedKind]);
 
+	const unpricedImportIds = useMemo(
+		() =>
+			new Set(
+				importCatalogRows.filter((r) => !r.pricing_available).map((r) => r.id)
+			),
+		[importCatalogRows]
+	);
+
 	const toggleImportPreset = useCallback(
 		(id: string) => {
-			if (existingModelIds.has(id)) return;
+			if (existingModelIds.has(id) || unpricedImportIds.has(id)) return;
 			setImportSelected((prev) => ({ ...prev, [id]: !prev[id] }));
 		},
-		[existingModelIds]
+		[existingModelIds, unpricedImportIds]
 	);
 
 	const selectAllImportPresets = useCallback(() => {
 		setImportSelected((prev) => {
 			const next = { ...prev };
 			for (const row of filteredImportCatalogRows) {
-				if (!existingModelIds.has(row.id)) {
+				if (!existingModelIds.has(row.id) && row.pricing_available) {
 					next[row.id] = true;
 				}
 			}
@@ -304,7 +417,12 @@ export function useModelsPageState() {
 
 	const runImportSelectedPresets = useCallback(async () => {
 		const ids = importCatalogRows
-			.filter((r) => importSelected[r.id] && !existingModelIds.has(r.id))
+			.filter(
+				(r) =>
+					importSelected[r.id] &&
+					!existingModelIds.has(r.id) &&
+					r.pricing_available
+			)
 			.map((r) => r.id);
 		if (ids.length === 0) {
 			notify('error', tImport('selectNone'));
@@ -318,7 +436,9 @@ export function useModelsPageState() {
 				const skipN = skipped_existing?.length ?? 0;
 				const failN = failed.length;
 				const detail = [
-					failN > 0 ? failed.map((f) => `${f.id}: ${f.message}`).join('\n') : '',
+					failN > 0
+						? failed.map((f) => `${f.id}: ${f.message}`).join('\n')
+						: '',
 					skipN > 0 && skipN <= 5 ? skipped_existing!.join(', ') : '',
 				]
 					.filter(Boolean)
@@ -327,8 +447,8 @@ export function useModelsPageState() {
 					failN > 0
 						? tImport('finishedWithFail', { created, failed: failN })
 						: skipN > 0
-							? tImport('finishedWithSkip', { created, skipped: skipN })
-							: tImport('finished', { created });
+						? tImport('finishedWithSkip', { created, skipped: skipN })
+						: tImport('finished', { created });
 				notify(failN > 0 ? 'error' : 'success', message, detail || undefined);
 				setShowImportCatalogModal(false);
 				await refreshModels();
@@ -341,61 +461,82 @@ export function useModelsPageState() {
 		} finally {
 			setImportSubmitting(false);
 		}
-	}, [existingModelIds, importCatalogRows, importSelected, notify, refreshModels, tImport]);
+	}, [
+		existingModelIds,
+		importCatalogRows,
+		importSelected,
+		notify,
+		refreshModels,
+		tImport,
+	]);
 
-	const applyImagePricingDraft = useCallback((draft: ImagePricingDraftState) => {
-		setImageBillingMode(draft.mode);
-		setPricingTierRows(draft.tiers);
-		setImagePerImageDraft(draft.perImage);
-	}, []);
+	const applyImagePricingDraft = useCallback(
+		(draft: ImagePricingDraftState) => {
+			setImageBillingMode(draft.mode);
+			setPricingTierRows(draft.tiers);
+			setImagePerImageDraft(draft.perImage);
+		},
+		[]
+	);
 
 	const fillFormFromModel = useCallback(
 		(model: ModelListItem) => {
 			const listTags = Array.isArray(model.tags) ? model.tags : [];
-			const outputMods = parseModelModalitiesJson(model.output_modalities) ?? ['text'];
-			const imageModel = isImageGenerationModel({
-				output_modalities: outputMods,
+			const outputMods = parseModelModalitiesJson(model.output_modalities) ?? [
+				'text',
+			];
+			const kind: ModelFormKind = resolveModelKind({
+				input_modalities: model.input_modalities,
+				output_modalities: model.output_modalities,
 				pricing_profile: model.pricing_profile,
 			});
-			const audioModel = isAudioModel({
-				pricing_profile: model.pricing_profile,
-			});
-			const kind: ModelFormKind = audioModel ? 'audio' : imageModel ? 'image' : 'llm';
+			const imageModel = kind === 'image';
+			const audioModel = kind === 'asr' || kind === 'tts';
+			const embeddingModel = kind === 'embedding';
 			setFormKind(kind);
 			setFormData({
 				id: model.id,
 				display_name: model.display_name || '',
 				vendor: normalizeModelVendorInput(model.vendor),
-				context_window: imageModel || audioModel ? '' : model.context_window?.toString() || '',
-				max_tokens: imageModel || audioModel ? '' : model.max_tokens?.toString() || '4096',
-				input_modalities: parseModelModalitiesJson(model.input_modalities) ?? ['text'],
+				context_window:
+					imageModel || audioModel
+						? ''
+						: model.context_window?.toString() || '',
+				max_tokens:
+					imageModel || audioModel || embeddingModel
+						? ''
+						: model.max_tokens?.toString() || '4096',
+				input_modalities: parseModelModalitiesJson(model.input_modalities) ?? [
+					'text',
+				],
 				output_modalities: outputMods,
 				released_at: model.released_at ?? '',
 				tags: listTags,
-				description: model.description ?? '',
+				note: model.note ?? '',
 				metadata: formatMetadataForEditor(model.metadata),
 			});
 			if (audioModel) {
-				setAudioPricingDraft(profileJsonToAudioDraftState(model.pricing_profile));
+				setAudioPricingDraft(
+					profileJsonToAudioDraftState(model.pricing_profile)
+				);
 				setPricingTierRows([]);
 			} else {
 				applyImagePricingDraft(profileJsonToDraftState(model.pricing_profile));
 			}
-			setCatalogScheduleWindows(profileJsonToCatalogScheduleDraft(model.pricing_profile));
+			setCatalogScheduleWindows(
+				profileJsonToCatalogScheduleDraft(model.pricing_profile)
+			);
 		},
 		[applyImagePricingDraft]
 	);
 
-	const handleImageBillingModeChange = useCallback((mode: ImageBillingModeDraft) => {
-		setImageBillingMode(mode);
-		if (mode === 'per_image') {
-			setPricingTierRows([]);
-			return;
-		}
-		setPricingTierRows((rows) =>
-			draftRowsHaveImageTokenPrices(rows) ? rows : [createDefaultImageTokenTierRow()]
-		);
-	}, []);
+	const handleImageBillingModeChange = useCallback(
+		(mode: ImageBillingModeDraft) => {
+			setImageBillingMode(mode);
+			setPricingTierRows((rows) => imagePricingRowsForMode(rows, mode));
+		},
+		[]
+	);
 
 	const handleCreate = useCallback(
 		(presetVendorKey?: string, kind: ModelFormKind = 'llm') => {
@@ -404,7 +545,9 @@ export function useModelsPageState() {
 			setDuplicateSourceModelId(null);
 			setFormKind(kind);
 			const vendor =
-				presetVendorKey !== undefined ? presetVendorKey : EMPTY_MODEL_FORM.vendor;
+				presetVendorKey !== undefined
+					? presetVendorKey
+					: EMPTY_MODEL_FORM.vendor;
 			if (kind === 'image') {
 				setFormData({
 					...EMPTY_IMAGE_MODEL_FORM,
@@ -415,12 +558,22 @@ export function useModelsPageState() {
 					tiers: [createDefaultImageTokenTierRow()],
 					perImage: createDefaultImagePerImageDraft(),
 				});
-			} else if (kind === 'audio') {
+			} else if (kind === 'embedding') {
 				setFormData({
-					...EMPTY_AUDIO_MODEL_FORM,
+					...EMPTY_EMBEDDING_MODEL_FORM,
 					vendor,
 				});
-				setAudioPricingDraft(createDefaultAudioPricingDraft());
+				setPricingTierRows([createDefaultEmbeddingTierRow()]);
+			} else if (kind === 'asr' || kind === 'tts') {
+				setFormData({
+					...(kind === 'tts' ? EMPTY_TTS_MODEL_FORM : EMPTY_ASR_MODEL_FORM),
+					vendor,
+				});
+				setAudioPricingDraft(
+					kind === 'tts'
+						? createDefaultAudioCharacterPricingDraft()
+						: createDefaultAudioPricingDraft()
+				);
 				setPricingTierRows([]);
 			} else {
 				setFormData({
@@ -456,37 +609,75 @@ export function useModelsPageState() {
 					setPricingTierRows([]);
 				} else {
 					setPricingTierRows((rows) =>
-						draftRowsHaveImageTokenPrices(rows) ? rows : [createDefaultImageTokenTierRow()]
+						draftRowsHaveImageTokenPrices(rows)
+							? rows
+							: [createDefaultImageTokenTierRow()]
 					);
 				}
 				return mode;
 			});
 			return;
 		}
-		if (kind === 'audio') {
+		if (kind === 'embedding') {
 			setFormData((prev) => ({
 				...prev,
-				input_modalities: prev.input_modalities.includes('audio')
-					? prev.input_modalities.filter((m) => m !== 'image')
-					: ['audio'],
+				input_modalities: ['text'],
+				output_modalities: ['embedding'],
+				max_tokens: '',
+			}));
+			setPricingTierRows((rows) =>
+				rows.length === 0 || draftRowsLookLikeImageOnly(rows)
+					? [createDefaultEmbeddingTierRow()]
+					: rows
+			);
+			return;
+		}
+		if (kind === 'asr') {
+			// ASR：输入 audio、输出 text；计费按秒或 token。
+			setFormData((prev) => ({
+				...prev,
+				input_modalities: ['audio'],
 				output_modalities: ['text'],
 				context_window: '',
 				max_tokens: '',
 			}));
 			setAudioPricingDraft((prev) => {
+				if (prev.mode === 'per_character')
+					return createDefaultAudioPricingDraft();
 				if (prev.mode === 'token') {
 					const hasTier = prev.tiers.some(
 						(r) => r.input_price.trim() !== '' || r.output_price.trim() !== ''
 					);
 					return hasTier ? prev : createDefaultAudioTokenPricingDraft();
 				}
-				return prev.price_per_second.trim() !== '' ? prev : createDefaultAudioPricingDraft();
+				return prev.price_per_second.trim() !== ''
+					? prev
+					: createDefaultAudioPricingDraft();
 			});
 			setPricingTierRows([]);
 			return;
 		}
+		if (kind === 'tts') {
+			// TTS：输入 text、输出 audio；只支持按字符计费。
+			setFormData((prev) => ({
+				...prev,
+				input_modalities: ['text'],
+				output_modalities: ['audio'],
+				context_window: '',
+				max_tokens: '',
+			}));
+			setAudioPricingDraft((prev) =>
+				prev.mode === 'per_character' && prev.price_per_character.trim() !== ''
+					? prev
+					: createDefaultAudioCharacterPricingDraft()
+			);
+			setPricingTierRows([]);
+			return;
+		}
 		setFormData((prev) => {
-			const withoutImage = prev.output_modalities.filter((m) => m !== 'image');
+			const withoutImage = prev.output_modalities.filter(
+				(m) => m !== 'image' && m !== 'embedding'
+			);
 			const input = prev.input_modalities.includes('text')
 				? prev.input_modalities
 				: ['text', ...prev.input_modalities.filter((m) => m !== 'audio')];
@@ -533,7 +724,9 @@ export function useModelsPageState() {
 		setDuplicateSourceModelId(sourceId);
 		setEditingModel(null);
 		setFormData((current) =>
-			modelFormForDuplicate(current, (name) => tModal('copyDisplayName', { name }))
+			modelFormForDuplicate(current, (name) =>
+				tModal('copyDisplayName', { name })
+			)
 		);
 		setPricingTierRows((rows) => structuredClone(rows));
 		setCatalogScheduleWindows((windows) => structuredClone(windows));
@@ -569,9 +762,7 @@ export function useModelsPageState() {
 			return;
 		}
 
-		setSelectedKind(
-			isImageGenerationModel(model) ? 'image' : isAudioModel(model) ? 'audio' : 'llm'
-		);
+		setSelectedKind(resolveModelKind(model));
 		const vendor = normalizeModelVendorInput(model.vendor);
 		if (vendor) setSelectedVendor(vendor);
 		void handleEdit(model);
@@ -618,13 +809,25 @@ export function useModelsPageState() {
 	}, [formData, tagInput]);
 
 	const handleRemoveTag = useCallback((tag: string) => {
-		setFormData((prev) => ({ ...prev, tags: prev.tags.filter((x) => x !== tag) }));
+		setFormData((prev) => ({
+			...prev,
+			tags: prev.tags.filter((x) => x !== tag),
+		}));
 	}, []);
 
 	const toggleFormModality = useCallback(
 		(kind: 'input_modalities' | 'output_modalities', modality: string) => {
 			setFormData((prev) => {
-				const current = prev[kind];
+				if (kind === 'output_modalities' && modality === 'embedding') {
+					// Embedding 与其它输出模态互斥
+					return prev.output_modalities.includes('embedding')
+						? { ...prev, output_modalities: ['text'] }
+						: { ...prev, output_modalities: ['embedding'], max_tokens: '' };
+				}
+				const current =
+					kind === 'output_modalities'
+						? prev[kind].filter((m) => m !== 'embedding')
+						: prev[kind];
 				const next = current.includes(modality)
 					? current.filter((m) => m !== modality)
 					: [...current, modality];
@@ -655,12 +858,15 @@ export function useModelsPageState() {
 					prev.output_modalities.includes('image')
 				) {
 					setPricingTierRows((rows) =>
-						draftRowsLookLikeImageOnly(rows) ? [createDefaultNewModelTierRow()] : rows
+						draftRowsLookLikeImageOnly(rows)
+							? [createDefaultNewModelTierRow()]
+							: rows
 					);
 					return {
 						...prev,
 						[kind]: nextList,
-						max_tokens: prev.max_tokens.trim() !== '' ? prev.max_tokens : '8192',
+						max_tokens:
+							prev.max_tokens.trim() !== '' ? prev.max_tokens : '8192',
 					};
 				}
 				return { ...prev, [kind]: nextList };
@@ -670,20 +876,26 @@ export function useModelsPageState() {
 	);
 
 	const handleSave = useCallback(async () => {
+		if (!formData.id.trim()) {
+			setSaveError(tModal('modelIdRequiredError'));
+			return;
+		}
+		if (!parseMetadataForSave(formData.metadata).ok) {
+			setSaveError(tModal('invalidMetadata'));
+			return;
+		}
 		setSaveError('');
 		setIsSaving(true);
 		try {
-			const isImage =
-				formKind === 'image' ||
-				isImageGenerationModel({ output_modalities: formData.output_modalities });
-			const isAudio = formKind === 'audio';
+			const isImage = formKind === 'image';
+			const isAudio = formKind === 'asr' || formKind === 'tts';
 			const imageDraft =
 				isImage && !isAudio
 					? {
 							mode: imageBillingMode,
 							tiers: pricingTierRows,
 							perImage: imagePerImageDraft,
-						}
+					  }
 					: null;
 			const audioDraft = isAudio ? audioPricingDraft : null;
 			const result = await saveModel(
@@ -704,7 +916,7 @@ export function useModelsPageState() {
 			}
 		} catch (error) {
 			console.error('Save error:', error);
-			setSaveError('Save failed, please try again');
+			setSaveError(tCommon('saveFailed'));
 		} finally {
 			setIsSaving(false);
 		}
@@ -718,6 +930,8 @@ export function useModelsPageState() {
 		imagePerImageDraft,
 		pricingTierRows,
 		refreshModels,
+		tModal,
+		tCommon,
 	]);
 
 	const closeModal = useCallback(() => {
@@ -726,23 +940,39 @@ export function useModelsPageState() {
 	}, [isDeleting, isSaving]);
 
 	const clearFilters = useCallback(() => {
+		setModelSearch('');
 		setSelectedVendor(ALL_VENDORS_KEY);
 		setSelectedKind(DEFAULT_MODEL_LIST_KIND_FILTER);
+		setSelectedLifecycle(DEFAULT_MODEL_LIFECYCLE_FILTER);
 	}, []);
 
 	const isAllVendors = selectedVendor === ALL_VENDORS_KEY;
-	const activeVendorKey = isAllVendors ? (vendorKeys[0] ?? 'other') : selectedVendor || vendorKeys[0] || 'other';
-	const activeVendorTitle = isAllVendors ? tCatalog('allVendors') : getModelVendorLabel(activeVendorKey);
+	const activeVendorKey = isAllVendors
+		? vendorKeys[0] ?? 'other'
+		: selectedVendor || vendorKeys[0] || 'other';
+	const activeVendorTitle = isAllVendors
+		? tCatalog('allVendors')
+		: getModelVendorLabel(activeVendorKey);
 	const hasVendorFilter = !isAllVendors;
-	const hasActiveFilter = hasVendorFilter || selectedKind !== DEFAULT_MODEL_LIST_KIND_FILTER;
+	const hasActiveFilter =
+		Boolean(modelSearch.trim()) ||
+		hasVendorFilter ||
+		selectedKind !== DEFAULT_MODEL_LIST_KIND_FILTER ||
+		selectedLifecycle !== DEFAULT_MODEL_LIFECYCLE_FILTER;
 
 	return {
 		isLoading,
 		models,
+		modelSearch,
+		setModelSearch,
 		selectedVendor,
 		setSelectedVendor,
 		selectedKind,
 		setSelectedKind,
+		selectedLifecycle,
+		setSelectedLifecycle,
+		lifecycleCounts,
+		lifecycleFilteredCount: lifecycleFilteredModels.length,
 		kindCounts,
 		selectedVendorItems,
 		modelsByVendor,
@@ -782,6 +1012,9 @@ export function useModelsPageState() {
 		importCatalogKind,
 		setImportCatalogKind,
 		importCatalogKindCounts,
+		importCatalogLifecycle,
+		setImportCatalogLifecycle,
+		importCatalogLifecycleCounts,
 		filteredImportCatalogRows,
 		importCatalogLoading,
 		importCatalogError,
@@ -806,5 +1039,9 @@ export function useModelsPageState() {
 		toggleFormModality,
 		handleSave,
 		closeModal,
+		refreshModels,
+		reloadModelsQuietly,
+		officialReport,
+		setOfficialReport,
 	};
 }

@@ -13,6 +13,7 @@ import {
 import { getProviderQuotaAdapter } from '@octafuse/core/provider-quota';
 import {
 	isKnownProviderKind,
+	providerImportStoredFields,
 	resolveStoredProviderPresentation,
 	listStaticProviderImportPresets,
 } from '@/lib/provider-import-preset';
@@ -85,6 +86,7 @@ function enrichProviderRow(provider: AdminProviderRow): AdminProviderRow {
 		...provider,
 		kind: String(provider.kind ?? ''),
 		kind_labels: presentation.kindLabels ?? undefined,
+		kind_descriptions: presentation.kindDescriptions ?? undefined,
 		vendor_key: presentation.vendorKey,
 		icon_key: presentation.iconKey,
 		catalog_links: presentation.catalogLinks ?? undefined,
@@ -135,7 +137,7 @@ export async function createProviderService(
 			name,
 			kind,
 			endpoints: endpointsJson,
-			description: body.description,
+			note: body.note,
 			apiKey,
 			status,
 		})
@@ -164,7 +166,7 @@ export async function revealProviderApiKeyService(
 }
 
 /**
- * PATCH 供应商；`api_key` 空串/未传 = 不改；写 `endpoints`（权威）。
+ * PATCH 供应商；`api_key` 未传 = 不改，显式空串/null = 清空；写 `endpoints`（权威）。
  */
 export async function updateProviderService(
 	repos: GatewayRepositories,
@@ -184,8 +186,8 @@ export async function updateProviderService(
 	if (body.kind !== undefined) {
 		patch.kind = normalizeProviderKind(body.kind, false);
 	}
-	if (body.description !== undefined) {
-		patch.description = body.description;
+	if (body.note !== undefined) {
+		patch.note = body.note;
 	}
 	if ('endpoints' in body) {
 		patch.endpoints = resolveEndpointsFromMutation(body);
@@ -194,10 +196,7 @@ export async function updateProviderService(
 		patch.status = normalizeProviderStatus(body.status);
 	}
 	if (body.api_key !== undefined) {
-		const apiKey = String(body.api_key ?? '').trim();
-		if (apiKey) {
-			patch.api_key = apiKey;
-		}
+		patch.api_key = String(body.api_key ?? '').trim();
 	}
 
 	if (Object.keys(patch).length === 0) return;
@@ -229,11 +228,11 @@ export async function deleteProviderService(repos: GatewayRepositories, id: stri
 /**
  * 从 `lib/provider-import-presets.json` 按 **catalog 键**导入 Provider：
  * 写入占位 `PROVIDER_IMPORT_PENDING_API_KEY`，须在 Admin 中替换为真实密钥。
- * `kind` 写成模板英文名；同一类型下同名才追加 `(2)` 后缀。
+ * `kind` 写成模板英文名；显示名按 `locale` 取目录文案（中文 / 英文）。同一类型下同名才追加 `(2)` 后缀。介绍不入库。
  */
 export async function importProvidersFromStaticPresetsService(
 	repos: GatewayRepositories,
-	input: { ids: string[] }
+	input: { ids: string[]; locale?: string | null }
 ): Promise<AdminProvidersImportOutput> {
 	const uniqueIds = [...new Set((input.ids ?? []).map((x) => String(x).trim()).filter((x) => x.length > 0))];
 	if (uniqueIds.length === 0) {
@@ -257,28 +256,27 @@ export async function importProvidersFromStaticPresetsService(
 				throw badRequest(`Unknown static preset catalog key: ${catalogKey}`);
 			}
 
-			const baseName = String(preset.name ?? '').trim();
-			if (!baseName) {
+			const stored = providerImportStoredFields(preset, input.locale);
+			if (!stored.kind) {
 				throw badRequest(`Static preset catalog key "${catalogKey}": missing name`);
 			}
 
 			let name: string;
 			try {
-				name = suggestUniqueProviderImportName(baseName, baseName, existingNameKindKeys);
+				name = suggestUniqueProviderImportName(stored.name, stored.kind, existingNameKindKeys);
 			} catch (error) {
 				throw badRequest(error instanceof Error ? error.message : 'Unable to allocate unique provider name');
 			}
 
 			await createProviderService(repos, {
 				name,
-				kind: baseName,
+				kind: stored.kind,
 				endpoints: preset.endpoints,
-				description: preset.description ?? null,
 				api_key: PROVIDER_IMPORT_PENDING_API_KEY,
 				status: 'active',
 			});
 
-			existingNameKindKeys.add(providerNameKindKey(name, baseName));
+			existingNameKindKeys.add(providerNameKindKey(name, stored.kind));
 			created++;
 		} catch (e) {
 			const message = e instanceof Error ? e.message : String(e);

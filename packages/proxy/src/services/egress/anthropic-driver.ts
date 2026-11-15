@@ -5,18 +5,23 @@ import { applyRouteExtraHeaders, resolveProviderUpstreamSecret, resolveUpstreamE
 import type { RouteResult } from '../model-router';
 import type { UsageFromStream } from '../proxy';
 import { buildRouteRequestBody } from '../route-default-params';
+import { sanitizeRewrappedHeaders } from './response-headers';
 import { extractUpstreamRequestId, normalizeUpstreamId } from './upstream-request-id';
 import type { RequestTimingAttempt, RequestTimingCollector } from '../request-timing';
 import {
   peekResponseFirstEvent,
   type FirstEventTimeoutOptions,
 } from '../stream-first-event-timeout';
+import { fetchUntilHeaders, type UpstreamHeadersTimeoutOptions } from './upstream-fetch-timeout';
 import {
   applyStreamIdleTimeout,
   createStreamIdleClock,
   readWithIdleTimeout,
+  streamIdleTimeoutErrorFrame,
   type StreamIdleClockOptions,
 } from './stream-idle-timeout';
+
+const idleFrameEncoder = new TextEncoder();
 
 const EMPTY_USAGE_LOCAL: UsageFromStream = {
   input_tokens: 0,
@@ -177,6 +182,16 @@ async function pumpWithUsageTracking(
         applyStreamIdleTimeout(usage);
         console.log('[Gateway Proxy] anthropic stream idle timeout, resolving with partial usage');
         await reader.cancel();
+        // 干净 EOF 会被部分 SDK 当成正常结束；写协议原生终止错误帧让下游可见失败。
+        // 透传无行缓冲：若上游恰好停在行中间，下游会解析失败，同样表现为报错（概率极低，不特殊处理）。
+        if (!clientDisconnected) {
+          try {
+            await writer.write(idleFrameEncoder.encode(streamIdleTimeoutErrorFrame('anthropic')));
+          } catch {
+            clientDisconnected = true;
+            usage.cancelled = true;
+          }
+        }
         break;
       }
       const { done, value } = chunk;
@@ -277,7 +292,7 @@ async function nonStreamResponseWithUsage(
       response: new Response(text, {
         status: response.status,
         statusText: response.statusText,
-        headers: response.headers,
+        headers: sanitizeRewrappedHeaders(response.headers),
       }),
       usagePromise: Promise.resolve(usage),
     };
@@ -301,7 +316,7 @@ export async function dispatchAnthropicRoute(
   requestSignal?: AbortSignal,
   timing?: RequestTimingCollector | null,
   attempt?: RequestTimingAttempt,
-  options?: FirstEventTimeoutOptions & StreamIdleClockOptions
+  options?: FirstEventTimeoutOptions & StreamIdleClockOptions & UpstreamHeadersTimeoutOptions
 ): Promise<{ response: Response; usagePromise: Promise<UsageFromStream>; upstreamRequestId: string | null }> {
   const url = resolveUpstreamEndpoint('anthropic', 'messages', route.providerEndpoints, {
     providerId: route.providerId,
@@ -311,18 +326,23 @@ export async function dispatchAnthropicRoute(
     ...buildRouteRequestBody(route, body),
     model: route.providerModelName,
   };
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: applyRouteExtraHeaders(
-      {
-        'Content-Type': 'application/json',
-        'x-api-key': secret,
-        'anthropic-version': '2023-06-01',
-      },
-      route.customParams
-    ),
-    body: JSON.stringify(requestBody),
-  });
+  const isStreamRequest = (requestBody as { stream?: unknown }).stream === true;
+  const response = await fetchUntilHeaders(
+    url,
+    {
+      method: 'POST',
+      headers: applyRouteExtraHeaders(
+        {
+          'Content-Type': 'application/json',
+          'x-api-key': secret,
+          'anthropic-version': '2023-06-01',
+        },
+        route.customParams
+      ),
+      body: JSON.stringify(requestBody),
+    },
+    isStreamRequest ? options?.headersTimeoutMs : undefined
+  );
   timing?.markAttemptHeaders(attempt, response.status);
   const upstreamRequestId = extractUpstreamRequestId(response.headers);
 

@@ -17,7 +17,7 @@ Authorization: Bearer sk-admin-<64 hex characters>
 
 浏览器登录会创建数据库 Session，并通过 `admin_session` Cookie 识别为 `console:<username>`。Console 拥有完整业务权限，也是唯一可以管理集成密钥的主体。
 
-集成密钥（Integration Keys）在后台 **系统集成 → 集成密钥（Integration Keys）** 创建。每个外部集成应使用独立、最小权限 Key；Key 主体记录为 `admin_key:<id>`。权限包括 `users.*`、`user_keys.*`、`providers.*`、`models.*`、`routes.*`、`config.*`、`analytics.read`、`logs.read`、`playground.execute`、`mcp.read`、`mcp.write` 和 `mcp.secrets.read`；`*.write` 自动包含对应 `*.read`，`*.secrets.read` 不随 write 授予，`*` 代表全部可委派业务权限，但不包含集成密钥或 Session 管理。
+集成密钥（Integration Keys）在后台 **系统集成 → 集成密钥（Integration Keys）** 创建。每个外部集成应使用独立、最小权限 Key；Key 主体记录为 `admin_key:<id>`。权限包括 `users.*`、`user_keys.*`、`oauth.read`、`oauth.write`、`oauth.consent`、`providers.*`、`models.*`、`routes.*`、`config.*`、`analytics.read`、`logs.read`、`playground.execute`、`mcp.read`、`mcp.write`、`mcp.secrets.read` 和 `maintenance.*`；`*.write` 自动包含对应 `*.read`，`*.secrets.read` 不随 write 授予，`*` 代表全部可委派业务权限，但不包含集成密钥或 Session 管理。
 
 升级迁移会把非空 `system_config.MASTER_KEY` 原值复制为普通全权限 Key `legacy-master`，确保旧调用方继续工作；随后的迁移会删除该配置行。新认证只读取 `admin_api_keys`。请在稳定后为外部系统创建具名 Key，并轮换或吊销 `legacy-master`。
 
@@ -71,17 +71,26 @@ Authorization: Bearer sk-admin-<64 hex characters>
 | `/admin/providers/:id/api-key` | GET | `providers.api_key` 明文揭示 | Admin UI |
 | `/admin/providers/:id/quota` | GET | 按 `kind` 实时查询上游余额 / 周期额度；不落库、不回显密钥 | Admin UI |
 | `/admin/providers/import/catalog` | GET | 内置 Provider 模板摘要（无密钥） | Admin UI |
-| `/admin/providers/import` | POST | 请求体 `{"ids":["0","1",…]}`：catalog 键（非 provider id）；每次导入新增 `providers` 行（UUID id；`kind` 为模板英文名；同一 `kind` 下同名自动后缀）；占位 API Key，须在 Admin 中替换 | Admin UI、运维脚本 |
+| `/admin/providers/import` | POST | 请求体 `{"ids":["0","1",…],"locale":"zh"}`：catalog 键（非 provider id）；每次导入新增 `providers` 行（UUID id；`kind` 为模板英文名；`name` 按 `locale` 取中文或英文目录名称；介绍不入库；同一 `kind` 下同名自动后缀）；占位 API Key，须在 Admin 中替换 | Admin UI、运维脚本 |
 | `/admin/models` | GET, POST, GET/PATCH/DELETE `/:id` | `models`（含可选 `route_policy`），`model_tags` | Admin UI |
+| `/admin/providers/sync/diff` | GET | 各 Provider 与内置官方模板的差异报告：按 `kind` 分组，逐字段（`endpoints.<protocol>`）列出新增 / 变更 / 仅本地有。`note` 不参与比对。另列出 `kind` 已不在模板中的 provider（`orphans`） | Admin UI |
+| `/admin/providers/sync/apply` | POST | 请求体 `{"items":[{"provider_id","fields":["endpoints.openai",…]}]}`：服务端重算差异，只把选中的端点写成官方值；不写 `note` / `api_key` / `status` / `name` / `kind` | Admin UI |
+| `/admin/models/sync/diff` | GET | 各 Model 与内置静态目录的差异报告：按厂商分组，逐字段（`display_name`、`vendor`、`context_window`、`max_tokens`、`released_at`、`input_modalities`、`output_modalities`、`pricing_profile`）列出新增 / 变更。`note` 不参与比对。价格按 `BILLING_CURRENCY` 取目录价并逐叶子路径对比。目录里没有的自建模型、目录未给出的字段不参与 | Admin UI |
+| `/admin/models/sync/apply` | POST | 请求体 `{"items":[{"model_id","fields":["pricing_profile",…]}]}`：服务端重算差异，只把选中字段写成官方值（经 `updateModelService`，路由价格覆盖时段对齐照常执行）；不写 `note` / `tags` / `metadata` / `route_policy` | Admin UI |
 | `/admin/models/import/catalog` | GET | 内置静态目录可选项摘要（不含完整 `pricing_profile`） | Admin UI |
 | `/admin/models/import` | POST | 请求体 `{"ids":["…"]}`：仅导入指定预设 → `models`（按 `BILLING_CURRENCY` 选用 USD/CNY 价；**同 id 不覆盖**，记入 `skipped_existing`；**不**写入 `model_tags`） | Admin UI、运维脚本 |
 | `/admin/routes` | GET（`?model_id=&provider_id=`）, POST, GET/PATCH/DELETE `/:id` | `model_surfaces`、`route_pools`、`model_routes`（Surface → Pool → Target） | Admin UI |
 | `/admin/routes/pools/:poolId` | PATCH | `route_pools.strategy` / `tier_strategies` / `sticky_routing`（Pool 策略与 Provider 粘性） | Admin UI |
 | `/admin/routes/pools/:poolId/sticky/bindings/summary` | GET | 活跃粘性绑定按 target 聚合（epoch 有效且未过期） | Admin UI |
+| `/admin/routes/pools/:poolId/sticky/bindings` | GET | 分页列出当前粘在 Provider 上的用户（可按 `route_target_id` 筛选） | Admin UI |
 | `/admin/routes/pools/:poolId/sticky/bindings/lookup` | GET | 按 `user_id` / `email` + surface 上下文反查单用户绑定 | Admin UI |
 | `/admin/routes/pools/:poolId/sticky/bindings/:affinityHash` | DELETE | 强制解绑（不校验 `binding_token`） | Admin UI |
 | `/admin/routes/pools/:poolId/sticky/reset` | POST | bump `sticky_epoch`，使本 pool 全部绑定失效 | Admin UI |
 | `/admin/playground` | POST | Routes：`routeId` 或 `routeDraft` 直连上游；Tools：`toolId`+`provider` 读 catalog 直连引擎（均可测、不计费、不写日志、无 failover） | Admin UI、运维联调 |
+| `/admin/oauth/apps`、`/:id`、`/:id/revoke` | GET, POST, PATCH, DELETE | `oauth_apps` + `oauth_access_tokens` 统计；应用目录与按应用撤销（`oauth.read` / `oauth.write`；`/:id/revoke` 的 `none` 配 `client_name` 撤销「未归属」一组） | Admin UI |
+| `/admin/oauth/clients` | GET | `oauth_clients`（可按 `app_id` 筛选） | Admin UI |
+| `/admin/oauth/authorization-requests/:id`、`/:id/accept`、`/:id/reject` | GET, POST | `oauth_authorization_requests`；同意页读取请求、提交决定（`oauth.consent`；`accept` 的 body 为 `{"user_id"}`，响应 `{"redirect_uri"}`） | 门户同意页 |
+| `/admin/oauth-access-tokens`、`/revoke`、`/cleanup`、`/:id/revoke` | GET, POST | `oauth_access_tokens`（列表支持 `app_id`、`client_name`、`status=active、renewable、expired、revoked`） | Admin UI |
 | `/admin/mcp-servers` | GET, POST | `mcp_servers`（列表脱敏 URL 与鉴权头） | Admin UI |
 | `/admin/mcp-servers/:id` | GET, PATCH, DELETE | `mcp_servers`（`pricing` 为服务默认按次价格） | Admin UI |
 | `/admin/mcp-servers/:id/reveal` | GET | 明文 URL 与鉴权头；需要 `mcp.secrets.read` | Admin UI |
@@ -94,7 +103,9 @@ Authorization: Bearer sk-admin-<64 hex characters>
 | `/admin/config` | GET, PUT | `system_config`（含 `ROUTE_STRATEGY`、`USER_CHARGED_COST_FACTOR_MODE`） | Admin UI |
 | `/admin/access-keys`、`/:id`、`/:id/secret`、`/:id/rotate`、`/:id/revoke` | GET, POST, PATCH | `admin_api_keys`；仅 Console Session，同源写请求 | Admin UI |
 | `/admin/business-timezone` | GET | `system_config.BUSINESS_TIMEZONE` | Admin UI（Provider 首屏加载） |
+| `/admin/maintenance` | GET（`maintenance.read`）, PUT（`maintenance.write`） | `system_config.MAINTENANCE_MODE`；见下文「维护模式」 | Admin UI、数据迁移、运维脚本 |
 | `/admin/request-logs` | GET | `api_key_request_logs`（**GlobalLogs**，多条件筛选分页） | Admin UI |
+| `/admin/request-logs/summary` | GET | `api_key_request_logs`，按维度精确汇总条数、Token 与四项金额 | 外部集成方（门户对账） |
 | `/admin/budget-audit-logs` | GET | **`user_audit_logs`**（左联 **`users`** 取 `email` 等，多维筛选分页） | Admin UI |
 | `/admin/analytics/models` | GET | `api_key_request_logs`，可选联 `model_tags` | Admin UI |
 | `/admin/analytics/providers` | GET | `api_key_request_logs`，按 Provider 聚合 | Admin UI |
@@ -117,6 +128,58 @@ Authorization: Bearer sk-admin-<64 hex characters>
 | **`GET /admin/models/import/catalog`** | Admin | Console Session 或 `models.read` | 仓库内 **静态 preset** 摘要，供导入 UI 勾选，**非**运行时 route 真相 |
 
 门户 / 公开站应使用 Proxy **`GET /catalog/models`**，详见 [用户接口 · 公开模型目录](./user.md#公开模型目录catalog-discovery)。用户个性化折扣用 **`GET /admin/users/:id/display-discounts`** overlay。门户仍走 Catalog + display-discounts；Agent 拉列表不再计入 RPM。Agent 与兼容客户端默认仍用 **`GET /v1/models`**（需用户 Key，默认 `default,free` route group）。
+
+---
+
+## 维护模式（`/admin/maintenance`） {#admin-maintenance}
+
+开启后，Proxy 对推理入口返回 **503** + `Retry-After`（错误码 `gateway.maintenance`），并可选同时冻结 Admin 的写接口。数据迁移的核心切换用它冻结写入；它也可单独用于任何维护窗口。运维说明见 [维护模式](../../operators/maintenance-mode.md)，客户端看到的响应见 [错误码](./error-codes.md)。
+
+状态存在 `system_config.MAINTENANCE_MODE`（JSON 文本，无 schema 迁移）。`PUT /admin/config` 不接受这个键，一律走本接口，避免写入未经校验的值。
+
+### `GET /admin/maintenance`
+
+需要 `maintenance.read`。直接读库（不走缓存），返回当前状态：
+
+```json
+{
+  "success": true,
+  "data": {
+    "config": {
+      "enabled": true,
+      "message": "",
+      "messages": { "en": "Back in about {minutes} minutes", "zh": "维护中，预计 {minutes} 分钟后恢复" },
+      "expected_end_at": "2026-10-25T05:30:00.000Z",
+      "block_admin_writes": true
+    },
+    "effective_message": "维护中，预计 29 分钟后恢复",
+    "remaining_minutes": 29,
+    "retry_after_seconds": 300,
+    "propagation_seconds": 5
+  }
+}
+```
+
+关闭时 `effective_message`、`remaining_minutes`、`retry_after_seconds` 为 `null`。`propagation_seconds` 是各 Proxy 节点读取配置的缓存上限，即开关最迟多久后全网生效。
+
+### `PUT /admin/maintenance`
+
+需要 `maintenance.write`。整体覆盖当前状态，请求体：
+
+| 字段 | 说明 |
+|------|------|
+| `enabled` | **必填**，布尔。`false` 时其余字段忽略，库里只留 `{"enabled":false}` |
+| `message` | 默认提示，≤500 字符，可含 `{minutes}`；空则用内置文案 |
+| `messages` | `{ "<语言>": "<提示>" }`，键如 `zh`、`en`、`zh-CN`，按请求的 `Accept-Language` 先精确后主语言匹配 |
+| `duration_minutes` | 预计时长（分钟，> 0，≤ 10080），由**服务端**按当前时间折算成 `expected_end_at` |
+| `expected_end_at` | ISO 8601 绝对时间；与 `duration_minutes` 二选一，同时给返回 400 |
+| `block_admin_writes` | 默认 `true`：冻结期间 Admin 写接口返回 503 |
+
+文案选择顺序：`messages` 匹配 → `message` → 内置文案（`Accept-Language` 首选 `zh*` 用中文，其余用英文）。模板含 `{minutes}` 但没有预计时间时，退回不带时间的内置文案，不会出现"预计  分钟"。
+
+### Admin 写冻结
+
+`block_admin_writes` 为真时，除 `GET` / `HEAD` / `OPTIONS` 外的 Admin 请求返回 `503`（`{ "success": false, "message": "...", "code": "gateway.maintenance" }` + `Retry-After`）。**不受影响**：`/admin/maintenance`（否则无法解除）、`/admin/access-keys/*`（迁移要临时签发密钥）、`/admin/playground/*`。门户的开通用户、加额请求会收到 503，应自行重试；加额有 `dedup_key` 幂等，重试不会重复加。读取配置失败时 Proxy 与 Admin 都 **fail-open**，宁可继续服务，也不因配置读取故障冻结全网。
 
 ---
 
@@ -643,18 +706,19 @@ curl "http://localhost:8789/api/admin/keys/uuid-here/logs?page=1&page_size=10" \
 
 一个 Provider = **一把** `api_key` + **`status`**（`active` \| `disabled`）+ **`kind`**。**无** `/admin/providers/:id/keys*` 子资源（迁移 0015 已删除 `provider_api_keys`）。
 
-`name` 是账号别名。`kind` 取导入模板的稳定英文 `name`（如 `OpenCode Zen`），或显式自定义 `__custom__`。已有行默认 `''`，表示尚未分类。唯一约束是 `(name, kind)`：同一别名可以属于不同类型；同一类型下同名返回 **409**，正文为 `A provider with this name and type already exists`。列表与详情会附带运行时解析的 `kind_labels`、`vendor_key`、`icon_key`、`catalog_links`（不落库）。已设置 `kind` 时图标与链接只跟模板走；`__custom__` 使用通用图标；空 `kind` 仍按名称与 Endpoint 推断。
+`name` 是账号别名。`kind` 取导入模板的稳定英文 `name`（如 `OpenCode Zen`），或显式自定义 `__custom__`。已有行默认 `''`，表示尚未分类。唯一约束是 `(name, kind)`：同一别名可以属于不同类型；同一类型下同名返回 **409**，正文为 `A provider with this name and type already exists`。列表与详情会附带运行时解析的 `kind_labels`、`kind_descriptions`（中、英、日、韩介绍，无模板时为 `null`）、`vendor_key`、`icon_key`、`catalog_links`（均不落库）。`note` 是运营手写备注。已设置 `kind` 时图标、介绍与链接只跟模板走；`__custom__` 使用通用图标且没有官方介绍；空 `kind` 仍按名称与 Endpoint 推断图标，介绍为 `null`。
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/admin/providers` | 列表；`api_key` **脱敏**；含 `kind`、`endpoints`、`status`、`has_pending_key`、`quota_supported`、`routes_count`、`active_routes_count` |
-| POST | `/admin/providers` | 创建；**`name` + `api_key` + `kind` 必填**；`kind` 须为已知模板英文名或 `__custom__`；管理后台不提交 `id`，由服务端生成 UUID。API 仍可传可选 `id`。另可传 `description`、`endpoints`、`status` |
+| POST | `/admin/providers` | 创建；**`name` + `api_key` + `kind` 必填**；`kind` 须为已知模板英文名或 `__custom__`；管理后台不提交 `id`，由服务端生成 UUID。API 仍可传可选 `id`。另可传 `note`、`endpoints`、`status` |
 | GET | `/admin/providers/:id` | 详情（脱敏 `api_key`） |
-| PATCH | `/admin/providers/:id` | 部分更新；省略 `kind` = 不改类型；`kind: ""` = 标为尚未分类；`api_key` 空串/未传 = **不改密钥**；`status` 仅 `active` \| `disabled`。改 `kind` 不覆盖已有 `endpoints` |
+| PATCH | `/admin/providers/:id` | 部分更新；省略 `kind` = 不改类型；`kind: ""` = 标为尚未分类；省略 `api_key` = **不改密钥**；显式 `api_key: ""`（或 `null`）= **清空密钥**；`status` 仅 `active` \| `disabled`。改 `kind` 不覆盖已有 `endpoints` |
 | DELETE | `/admin/providers/:id` | 删除；仍被 `model_routes` 引用时返回 **409**，须先删除或改绑对应 Target |
 | GET | `/admin/providers/:id/api-key` | **揭示明文** `api_key`（`{ success, data: { api_key } }`） |
 | GET | `/admin/providers/:id/quota` | 用该账号现有 `api_key` 实时查询额度。权限是 `providers.read`，响应不含密钥。不支持的 `kind`、空密钥或导入占位密钥返回 **400**。上游非 2xx 或响应无法解析返回 **502**（`message` 只有状态码，没有响应体）。超时返回 **504** |
-| GET / POST | `/admin/providers/import/catalog`、`/import` | 静态模板导入（占位 key，须手动替换）。写入 `kind =` 模板英文名；仅同一 `kind` 下同名才追加 `(2)` 后缀 |
+| GET / POST | `/admin/providers/sync/diff`、`/sync/apply` | 与官方模板同步：`diff` 只读，只比对端点；`note` 不参与。差异只在管理员手动检查时计算，列表接口不带 |
+| GET / POST | `/admin/providers/import/catalog`、`/import` | 静态模板导入（占位 key，须手动替换）。写入 `kind =` 模板英文名；`name` 按 `locale`（`zh` 中文，`ja` 日文，`ko` 韩文，其余英文）；介绍不入库。仅同一 `kind` 下同名才追加 `(2)` 后缀 |
 
 `GET /admin/providers/:id/quota` 的 `data` 是归一化快照，不保存。请求发往与该 `kind` 默认域名同一注册域的 https origin；保存的 Endpoint 若换了注册域，则回退默认 origin。
 
@@ -685,6 +749,8 @@ curl "http://localhost:8789/api/admin/keys/uuid-here/logs?page=1&page_size=10" \
 | `StepFun` | `GET /v1/accounts` | `balance` 为可用余额（CNY）。累计充值与累计赠送不写入快照 |
 | `Vercel AI Gateway` | `GET /v1/credits` | `balance` 为剩余额度（USD） |
 | `OpenCode Go` | `GET /zen/go/v1/usage` | `rolling` / `weekly` / `monthly` 的已用百分比与重置时间。`rolling` 记为 `5h`。`status: rate-limited` 视为该窗口已用尽 |
+| `Command Code` | `GET /alpha/billing/credits`；成功后再读 `GET /alpha/billing/subscriptions`，需要推算每月上限时再读 `GET /alpha/usage/summary` | 与 Provider API 同一把 Key。`monthlyCredits`、`purchasedCredits`、`freeCredits` 相加为剩余美元；有 `remainingCredits` 时以它为准。`windowLimits` 的 `fiveHour` / `weekly` 记为 `5h` / `weekly`（`used` / `cap` 为美元）。每月窗口优先用 `credits.monthlyCreditsGranted` 作上限，已用为上限减去 `monthlyCredits`。没有该字段、且已有滚动窗口时，用本账期 `totalMonthlyCredits` 加上剩余月度额度作为上限。重置时间取订阅 `currentPeriodEnd`。后两个请求失败或超时不影响已读到的余额和滚动窗口。按量计费且没有滚动窗口时，不编造每月窗口 |
+| `ElevenLabs` | `GET /v1/user/subscription` | 请求头是 `xi-api-key`。响应字段仍是 `character_count` / `character_limit`，产品已改称 credits，数值不变，记为窗口 `credits`。`next_character_count_reset_unix` 为重置时间。`status: free_disabled` 视为已用尽。欧盟等驻留域名与默认 `api.elevenlabs.io` 同一注册域时，请求发往已保存的端点主机 |
 | `MiniMax` | `GET https://www.minimaxi.com/v1/token_plan/remains`，失败时再请求 `GET https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains` | 优先取 `general` 模型的 5 小时与每周窗口。`*_usage_count` 是剩余次数；次数为 0 时改用剩余百分比。两台主机都在 `minimaxi.com` 上 |
 | `Zhipu GLM (Coding Plan)` | `GET /api/monitor/usage/quota/limit` | `CREDIT_LIMIT` / `TOKENS_LIMIT`。`unit=3,number=5` 为 5 小时，`unit=6,number=1` 为每周。`usage` 是上限，`percentage` 是已用百分比 |
 | `Z.AI GLM (Coding Plan)` | 同上，`api.z.ai` | 同上 |
@@ -702,7 +768,8 @@ curl "http://localhost:8789/api/admin/keys/uuid-here/logs?page=1&page_size=10" \
       "responses": "https://api.example.com/v1/responses",
       "images.generations": "https://api.example.com/v1/images/generations",
       "images.edits": "https://api.example.com/v1/images/edits",
-      "audio.transcriptions": "https://api.example.com/v1/audio/transcriptions"
+      "audio.transcriptions": "https://api.example.com/v1/audio/transcriptions",
+      "embeddings": "https://api.example.com/v1/embeddings"
     }
   },
   "anthropic": {
@@ -713,17 +780,18 @@ curl "http://localhost:8789/api/admin/keys/uuid-here/logs?page=1&page_size=10" \
     "base": "https://generativelanguage.googleapis.com/v1beta/models",
     "auth": "query-key",
     "endpoints": {
-      "models.generate": "https://example.com/v1beta/models/{model}:{action}"
+      "models.generate": "https://example.com/v1beta/models/{model}:{action}",
+      "models.embed": "https://example.com/v1beta/models/{model}:{action}"
     }
   }
 }
 ```
 
-`base` 走标准路径派生；capability 完整 URL 模板存在则覆盖派生结果。Gemini canonical 键为 **`models.generate`**，模板必须含 `{model}` 与 `{action}`；历史 `generateContent` / `streamGenerateContent` 键仍可读写，但新 UI 与规范化后的路由只生成 `models.generate`。可选 **`gemini.auth`**：`query-key`（`?key=`）或 `bearer`（`Authorization`）；省略则为 `query-key`。`auth` 仅允许出现在 `gemini`。
+`base` 走标准路径派生；capability 完整 URL 模板存在则覆盖派生结果。Gemini canonical 键为 **`models.generate`**（向量模型另有 **`models.embed`**，用于 `:embedContent` / `:batchEmbedContents`），模板必须含 `{model}` 与 `{action}`；历史 `generateContent` / `streamGenerateContent` 键仍可读写，但新 UI 与规范化后的路由只生成 `models.generate`。可选 **`gemini.auth`**：`query-key`（`?key=`）或 `bearer`（`Authorization`）；省略则为 `query-key`。`auth` 仅允许出现在 `gemini`。
 
 ### Models / Routes
 
-- **`/admin/models`**：CRUD；`PATCH` 可写 **`route_policy`**（TEXT JSON 或 `null` 清空）。含 **`GET /admin/models/import/catalog`** 与 **`POST /admin/models/import`**。Image 路由使用 OpenAI 协议；Audio 路由支持 OpenAI 与 DashScope，按 operation / adapter 校验。
+- **`/admin/models`**：CRUD；`PATCH` 可写 **`route_policy`**（TEXT JSON 或 `null` 清空）和运营备注 **`note`**。列表与详情另附 **`catalog_i18n`**（按 `models.id` 从静态目录解析的中、英、日、韩介绍，不落库；目录没有该模型时为 `null`）。含 **`GET /admin/models/import/catalog`** 与 **`POST /admin/models/import`**。Image 路由使用 OpenAI 协议；Audio 路由支持 OpenAI 与 DashScope，按 operation / adapter 校验。
 - **`/admin/routes`**：REST `GET/POST`、`GET/PATCH/DELETE /:id`；列表支持 `?model_id=&provider_id=`。创建时校验 provider 对该协议是否配置了 `endpoints` base 或任一 capability，并创建或复用对应 Request Surface / Route Pool。
   - **`priority`**：层（Proxy 按 **DESC** 硬序）。
   - **`weight`**：同层权重，整数 **≥ 1**（默认 1）；非法 → **400**。
@@ -750,6 +818,7 @@ curl "http://localhost:8789/api/admin/keys/uuid-here/logs?page=1&page_size=10" \
 
 - **Sticky 绑定可观测 / 排障**（挂在 `/admin/routes/pools/:poolId/sticky/*`，须在 `/:id` 通配之前注册）：
   - **`GET .../sticky/bindings/summary`** → `{ total_active, stale_count, targets: [{ route_target_id, active_count, share, last_updated_at }] }`。活跃行条件：`pool_epoch = route_pools.sticky_epoch` 且 `expires_at > now`。
+  - **`GET .../sticky/bindings?page=&page_size=&route_target_id=`** → `{ items: [{ affinity_hash, user_id, email, model_id, route_group, protocol, route_target_id, expires_at, remaining_seconds, updated_at }], total, page, page_size }`。按 `updated_at` 倒序；`page_size` 默认 20，上限 100。用户信息来自绑定行的 `affinity_key`（迁移 0034）；该迁移前写入、尚未续期的行 `user_id` / `model_id` 等为 `null`。
   - **`GET .../sticky/bindings/lookup?user_id=&email=&model_id=&route_group=&protocol=&request_operation=`**  
     用 surface 上下文（`resolveModelSurface`）校验属于该 pool，再按 `SHA-256(userId|model|routeGroup|protocol)` 查绑定。`email` 与 `user_id` 二选一。返回 `{ user_id, affinity_hash, affinity_key, binding }`；`binding` 可为 `null`。
   - **`DELETE .../sticky/bindings/:affinityHash`**：强制删除该 hash 行（管理端解绑，无 token CAS）。
@@ -775,13 +844,21 @@ curl "http://localhost:8789/api/admin/keys/uuid-here/logs?page=1&page_size=10" \
 - **校验**：`normalizeModelRoutePolicyInput`；须含顶层 `strategy` 和/或至少一条合法 `rules`。
 - **运行时**：仅 Proxy failover 路径；Admin Playground **不走**策略排序。解析时先看 `route_pools.tier_strategies[priority]`，再看 `route_pools.strategy`，然后才是模型 `route_policy`。
 
+### `GET /admin/models/sync/diff` 与 `POST /admin/models/sync/apply`
+
+- **用途**：静态目录（`packages/admin/lib/model-presets/*.json`）更新后，让已导入的 `models` 行与官方值对齐。差异只在管理员点「检查官方更新」时计算，`GET /admin/models` 列表不带差异信息。
+- **比对范围**：按 `models.id` 与目录项一一对应，字段为 `display_name`、`vendor`、`context_window`、`max_tokens`、`released_at`、`input_modalities`、`output_modalities`、`pricing_profile`。介绍只在静态目录里，`note` 是运营备注，两者都不参与比对。目录未给出（null）的字段不报差异，不会建议清空；模态不看顺序；价格按 `BILLING_CURRENCY` 选 `usd` / `cny` 分支，按叶子路径（如 `tiers[0].input_price`）展示新增 / 变更 / 仅本地有。
+- **默认选择**：普通字段默认「采用官方」；`pricing_profile` 直接影响计费，默认「保留当前」，需管理员核对后再选。「保留当前」不落库，下次检查仍会显示。
+- **应用**：请求体 `{ "items": [{ "model_id": "...", "fields": ["pricing_profile"] }] }`。服务端重新计算差异，只处理确实存在差异的所选字段，经 `updateModelService` 写入（路由价格覆盖的时段对齐照常执行）。不写 `note`、`tags`、`metadata`、`route_policy`，不碰路由。响应 `{ updated, skipped, failed: [{ model_id, message }] }`，单个模型失败不影响其它。
+- **权限**：与其它 Admin 路由相同，后台 Session，或具有 `models.read` / `models.write` 的 `Authorization: Bearer <ADMIN_API_KEY>`。
+
 ### `GET /admin/models/import/catalog`
 
-- **行为**：返回 `packages/admin/lib/model-presets/*.json`（合并后）每条预设的摘要（`id`、`display_name`、`vendor`、`kind`、`context_window`、`max_tokens`、`description`、`i18n`、`tier_count`、`pricing_label`、`pricing_preview`），供管理端勾选后再调用 **`POST /admin/models/import`**。`kind` 为 `llm` \| `image` \| `audio`（与管理后台模型列表 Kind 一致）；此处 `audio` **同时包含**语音转写与语音合成，与用户接口 `GET /v1/models?kind=audio` 对齐。英文描述与本地化摘要直接维护在对应的模型预设记录中。价格预览按当前 **`BILLING_CURRENCY`** 选用 `usd` / `cny` 分支（与导入写入同源）；响应另含顶层 **`billing_currency`**。
+- **行为**：返回 `packages/admin/lib/model-presets/*.json`（合并后）每条预设的摘要（`id`、`display_name`、`vendor`、`kind`、`context_window`、`max_tokens`、`description`、`i18n`、`tier_count`、`pricing_label`、`pricing_preview`），供管理端勾选后再调用 **`POST /admin/models/import`**。`kind` 为 `llm` \| `image` \| `asr` \| `tts` \| `embedding`（与管理后台模型列表 Kind 一致，规则见 [模型类型](../reference/model-kinds.md)）；语音识别与语音合成已分开，用户接口 `GET /v1/models?kind=asr` / `kind=tts` 与之对齐（`kind=audio` 为两者的兼容别名）。英文描述与本地化摘要直接维护在对应的模型预设记录中。价格预览按当前 **`BILLING_CURRENCY`** 选用 `usd` / `cny` 分支（与导入写入同源）；响应另含顶层 **`billing_currency`**。
 
 ### `POST /admin/models/import`
 
-- **请求体**：`{ "ids": ["glm-5", "gpt-5.2", ...] }`（**必填**；`ids` 须为非空字符串数组；重复 id 会去重；顺序保留）。
+- **请求体**：`{ "ids": ["glm-5", "gpt-5.2", ...] }`（**`ids` 必填**；须为非空字符串数组；重复 id 会去重；顺序保留）。介绍留在静态目录，不写入 `note`。
 - **行为**：仅处理 `ids` 中在静态目录存在的 id；根据当前 **`BILLING_CURRENCY`**（`USD` → `usd` 分支，`CNY` → `cny` 分支；库内为其他历史值时按 **`USD`** 分支取价）把该分支**整段**写入 `models.pricing_profile`（含 `tiers` / 图音频单价，以及可选官方时段 `schedule`）；**已存在同 `id` 的不导入、不覆盖**，该 id 记入 **`skipped_existing`**；否则 **INSERT** 新建。标签由运营在导入后自行维护，导入**不**写入 `model_tags`。未知 id 或校验失败记入 **`failed`**，其余仍处理。
 - **响应** `data`：`{ "billing_currency_used", "created", "updated"（恒为 0）, "skipped_existing": string[], "failed": [{ "id", "message" }] }`。
 
@@ -843,7 +920,7 @@ curl -sS "$GATEWAY_URL/v1/audio/transcriptions" \
    |---|---|---|---|
    | `doubao-seedream-5-0` | ¥0.22 / 张（一口价，不按分辨率翻倍） | **0.22** | **0.035** |
    | `doubao-seedream-5-0-pro` | 单图生成 ≤261 万像素（1.5K 及以下）¥0.30 / 以上 ¥0.60；参考图首张免费、之后 ¥0.02 | `by_size`：`1k` / `1.5k` **0.30**，`2k` **0.60**；缺省 **0.60**（方舟默认 2K）；`image.input.default=0.02` | **0.045** / **0.09**；input **0.003** |
-4. **Routes**：OpenAI SDK 入口选适配器 `volcengine-image`（上游 `volcengine` / `images.generations`）；流式与方舟原文走原生透传 `POST /v1/volcengine/images/generations`。`provider_model_name` 填方舟 Model ID。`watermark` 等由客户端请求或 route `custom_params` 按需传入，**不**写在模型预设里。
+4. **Routes**：OpenAI SDK 入口选适配器 `volcengine-image`（上游 `volcengine` / `images.generations`）；流式与方舟原文走原生透传 `POST /volcengine/api/v3/images/generations`。`provider_model_name` 填方舟 Model ID。`watermark` 等由客户端请求或 route `custom_params` 按需传入，**不**写在模型预设里。
 5. **Playground / Simulator**：选该路由 → generations；Seedream **图生图**走 `POST /v1/images/generations` + JSON `image`（勿用 multipart `/v1/images/edits`，火山无 OpenAI edits 形态）。
 6. **Request Logs**：核对 `pricing_audit.kind=image_per_image`、`billing_kind`、`output_image_count=1`、`charged_cost≈官方单价×charged_factor`。
 7. **curl**（用户 API Key）：
@@ -870,11 +947,14 @@ curl -sS "$GATEWAY_URL/v1/images/generations" \
     - 预设：`whisper-1` → `per_second`；`gpt-4o-mini-transcribe` / `gpt-4o-transcribe` / `gpt-4o-transcribe-diarize` → `token`（见 [user.md「语音转写」](user.md#语音转写audio-transcriptions)）。
   - **官方分时时段（`schedule`，可选）**：与 `tiers` / `image` / `audio` 同级，写入已有 `pricing_profile` TEXT JSON，无独立迁移。元素复用路由侧窗口形状 `{ start, end, factor, days? }`，单一 `factor` 作用于该档全部单价（input / output / cache / image_* / audio_*）。命中窗口取 `factor`，未命中为 `1`（无需 `mode`）。时区沿用 `system_config.BUSINESS_TIMEZONE`，不写入 JSON。半开区间 `[start, end)`，仅 `end` 可为 `24:00`，`start` 不得为 `24:00`；`factor ≥ 0`；同侧窗口禁止重叠。非法 `schedule` 会使整个 `pricing_profile` 解析失败。未配置时行为与历史一致。
   - Request log：迁移 **`0013_request_log_image_billing`** 增加 `billing_kind`、`input_image_count`、`output_image_count`；**`0014_request_log_audio_billing`** 增加 `audio_duration_seconds`。
-- **模型 Kind（Admin UI，无独立 DB 列）**：
-  - **Audio（语音转写）**：`pricing_profile` 含有效 `audio_billing_mode`（`per_second` + `audio`，或 `token` + `tiers`）；见 `isAudioTranscriptionModel`（`packages/core`）。
-  - **Image（文生图）**：非 Audio，且 `output_modalities` 含 `image`（**不要**用 `input` 含 `image` 判断——多模态 LLM 也会有）。
-  - **LLM**：其余；仅当 `output_modalities` 缺失时，才用历史 `pricing_profile.image` 兜底判定。
-  - Models / Routes UI 侧栏 Kind 为 **`llm` | `image` | `audio`（无 All）**，URL `?kind=` 与 `?vendor=` 组合；默认 `llm`。Image 卡片按 mode 展示 `/M` 或 `/image`；Audio 卡片按 mode 展示 `/s` 或 token in/out。
+- **模型 Kind（Admin UI，无独立 DB 列）**：Kind 为 `llm` | `image` | `asr` | `tts` | `embedding`，由 `input_modalities` / `output_modalities` / `pricing_profile` 派生，判定顺序、模态签名与一致性校验见 [模型类型](../reference/model-kinds.md)（实现：`packages/core/src/db/model-kind.ts` 的 `resolveModelKind`）。要点：
+  - **Embedding**：`output_modalities` 含 `embedding`。
+  - **Image（文生图）**：`output_modalities` 含 `image`（**不要**用 `input` 含 `image` 判断——多模态 LLM 也会有）；仅当输出模态缺失时，才用历史 `pricing_profile.image` 兜底。
+  - **ASR（语音识别）**：有效 `audio_billing_mode` 为 `per_second`（+ `audio`）或 `token`（+ `tiers`）；无有效计费模式时按模态签名（输出仅 `text`、输入含 `audio`）兜底。
+  - **TTS（语音合成）**：有效 `audio_billing_mode` 为 `per_character`（+ `audio.price_per_character`）；无有效计费模式时按模态签名（输出仅 `audio`、输入仅 `text`）兜底。
+  - **LLM**：其余（含输出同时有 `text` 与 `audio` 的全模态模型）。
+  - **保存校验**：`POST` / `PATCH /admin/models` 在计费模式与模态互相矛盾时返回 400（如 `per_character` 但输出不含 `audio`），更新时与库里现有值合并后校验。
+  - Models / Routes UI 侧栏 Kind 为 **`llm` | `image` | `asr` | `tts` | `embedding`（模型页另有 All）**，URL `?kind=` 与 `?vendor=` 组合；默认 `llm`，旧链接的 `?kind=audio` 落到 `asr`。Image 卡片按 mode 展示 `/M` 或 `/image`；ASR 卡片按 mode 展示 `/s` 或 token in/out；TTS 卡片展示按字符单价。
   - 文生图与语音转写**不使用**聊天字段 `context_window` / `max_tokens`（多数预设与保存为 `null`；Admin 卡片/表单隐藏这两项；部分 ASR token 预设可带 context/max 供上游约束）。LLM 的 `max_tokens` 缺省仍为 8192。迁移 **`0010_models_max_tokens_nullable`** 允许 `max_tokens` 为 NULL。
 - **路由计价（canonical）**：`model_routes.price_override` 只维护倍率（不复制计费模式或基础单价），**不再**要求 nested `metered` / `charged` tiers：
 
@@ -943,6 +1023,7 @@ curl -sS "$GATEWAY_URL/v1/images/generations" \
 |------|------|
 | `range` | `1h` / `1d` / `24h` / `7d` / `14d` / `30d`（UI 快捷按钮；`90d` 仍可通过 API 传入）；无 `start_date`+`end_date` 时默认 `1d` |
 | `start_date` / `end_date` | UTC `YYYY-MM-DD HH:mm:ss`；**与 Request Logs / Analytics 相同**；两者同时提供时优先于 `range` |
+| `preset` | 仪表盘对比提示。`today` 且起点等于业务日界时，与前一业务日的相同已过时长比较；其余值比较紧邻之前的等长时段，不影响请求时间窗解析 |
 
 响应 `data` 含：
 
@@ -953,6 +1034,7 @@ curl -sS "$GATEWAY_URL/v1/images/generations" \
 - **`timeseries`**：按 `granularity`（仅 `range` 时 `1h`/`1d`/`24h`→`hour`，更长→`day`；显式起止时不超过 48 小时为 `hour`）的 Token/请求/成本趋势；含 `cache_hit_rate`。`bucket` 是 `BUSINESS_TIMEZONE` 墙钟（日：`YYYY-MM-DD`，小时：`YYYY-MM-DD HH:MM:SS`），不是 UTC
 - **`granularity`**：`hour` | `day`
 - **`recentLogs`**、**`recentErrors`**
+- **`operations`**：区间运行摘要，基于全部匹配日志聚合，不使用近期活动样本。`window` 返回当前与对比窗口，均为半开区间；结束时间包含 API 所指定的秒，未来结束时间截到当前秒。`current` / `previous` 含请求状态计数、`charged` / `metered` / `standard` / `errorCost` 金额、故障转移请求数与有效记录数、平均上游尝试及样本数。成功请求计时使用原始样本的最近秩中位数与 P95：`ttftP50` / `ttftP95` 仅含有有效首响应计时的成功流式请求，优先首推理 Token，否则首正文 Token；`latencyP50` / `latencyP95` 是成功请求总耗时。两者都返回样本数，无样本为 `null`。`providers` 是按失败数排序的前 5 个上游账号，含总请求、失败及受影响的已识别用户数。`errorCategories` 按最终错误的 HTTP 状态及消息启发式归为限流、超时、鉴权、上游服务、请求参数或其他，不含没有写入请求日志的前置拒绝。
 
 ### `GET /admin/config`
 
@@ -965,18 +1047,18 @@ curl -sS "$GATEWAY_URL/v1/images/generations" \
 - **`BILLING_CURRENCY`**：仅允许写入 **`USD`** 或 **`CNY`**（大写）；否则返回 `400` 与 `success: false`。
 - **`ROUTE_STRATEGY`**：仅允许 **`hash_affinity`** \| **`weighted_random`** \| **`weight_priority`** \| **`weighted_round_robin`**（小写）；非法 → `400`。这是全局同层路由策略缺省，模型 `route_policy` 与 `route_pools.strategy` 可覆盖。详见 [route-strategies.md](../reference/route-strategies.md)。Proxy 进程内缓存约 **30s**。
 - **`USER_CHARGED_COST_FACTOR_MODE`**：仅允许 **`multiply`** \| **`min`**（小写）；非法 → `400`。控制 `users.charged_cost_factors` 如何与路由 Charged 有效倍率合成最终用户费用：默认 **`multiply`** 为路由用户计费 × 用户倍率；**`min`** 取两者较小值。用户倍率按本次 route group 查找（具体分组，其次 `"*"`，数字覆盖全部分组）。该模型与分组都未配置时两种模式都保持路由价。Proxy 进程内缓存约 **30s**。
-- **`STREAM_FIRST_EVENT_TIMEOUT_MS`**：空 / `0` 关闭；正整数毫秒开启文本流式首个 SSE 事件超时（超时返回 524 并 failover）。覆盖 Chat Completions、Responses、Anthropic Messages、Gemini `streamGenerateContent`。**不**作用于 Images / Audio / Realtime / Tools。未另设 `STREAM_FIRST_EVENT_TIMEOUT_ROUTE_GROUPS` 时只作用于路由组 `default`。Proxy 进程内缓存约 **30s**。
-- **`STREAM_FIRST_EVENT_TIMEOUT_ROUTE_GROUPS`**：空则在超时开启时只作用于 `default`；`*` / `all` 作用于全部路由组；否则为逗号分隔的路由组 id。非法空列表（例如只有逗号）→ `400`。
+- **`STREAM_FIRST_EVENT_TIMEOUT_MS`**：文本流式首个**带内容的 SSE 事件**超时（超时返回 524 并 failover；`:` 注释心跳不算事件；后面没有可切换的候选时不生效）。**未配置或空时默认 60000**；正整数毫秒为自定义值；`0` 关闭。覆盖 Chat Completions、Responses、Anthropic Messages、Gemini `streamGenerateContent`。**不**作用于 Images / Audio / Realtime / Tools。Proxy 进程内缓存约 **30s**。
+- **`STREAM_FIRST_EVENT_TIMEOUT_ROUTE_GROUPS`**：空 / 未配置 / `*` / `all` 作用于全部路由组；否则为逗号分隔的路由组 id。非法空列表（例如只有逗号）→ `400`。
 
-文本流式空闲 / 记账兜底时长（`STREAM_FIRST_CHUNK_TIMEOUT_MS` / `STREAM_IDLE_TIMEOUT_MS` / `USAGE_SAFETY_TIMEOUT_MS`）是代理服务**部署环境变量**，不在本接口。见 [streaming-billing.md](../reference/streaming-billing.md)。
+文本流式响应头 / 空闲 / 记账兜底时长（`STREAM_HEADERS_TIMEOUT_MS` / `STREAM_FIRST_CHUNK_TIMEOUT_MS` / `STREAM_IDLE_TIMEOUT_MS` / `USAGE_SAFETY_TIMEOUT_MS`）是代理服务**部署环境变量**，不在本接口。见 [streaming-billing.md](../reference/streaming-billing.md)。
 
 Agent Tools 也通过该接口维护配置：
 
 | 工具 | Catalog 键 | Active 键 | Provider 白名单 |
 |------|------------|-----------|-----------------|
-| Web Search | `WEB_SEARCH_CATALOG` | `WEB_SEARCH_ACTIVE` | `bocha`、`tavily`、`cleversee`、`tencent_wsa` |
-| Web Fetch | `WEB_FETCH_CATALOG` | `WEB_FETCH_ACTIVE` | `firecrawl`、`tavily`、`jina` |
-| Web Deep Search | `WEB_DEEP_SEARCH_CATALOG` | `WEB_DEEP_SEARCH_ACTIVE` | `firecrawl`、`jina` |
+| Web Search | `WEB_SEARCH_CATALOG` | `WEB_SEARCH_ACTIVE` | `bocha`、`tavily`、`cleversee`、`tencent_wsa`、`deepseek` |
+| Web Fetch | `WEB_FETCH_CATALOG` | `WEB_FETCH_ACTIVE` | `firecrawl`、`tavily`、`jina`、`deepseek` |
+| Web Deep Search | `WEB_DEEP_SEARCH_CATALOG` | `WEB_DEEP_SEARCH_ACTIVE` | `firecrawl`、`jina`、`deepseek` |
 | AI Detection | `AI_DETECTION_CATALOG` | `AI_DETECTION_ACTIVE` | 当前 `tencent_tms`（多 provider 架构，可扩展） |
 
 Catalog JSON 以 Provider id 为键。新价格使用版本化 `pricing`，例如：
@@ -1049,6 +1131,44 @@ Admin UI 登录后由 `BusinessTimezoneProvider` 调用，用于时间列展示�
 | `start_date` / `end_date` | 过滤 `created_at`（UTC，格式：`YYYY-MM-DD HH:mm:ss`） |
 
 `data` 每条日志即 **`api_key_request_logs` 行**（读接口不 JOIN `models` / `providers`；展示名依赖写入时快照列）。**`model_name`** / **`provider_name`** 为请求当时展示名快照；**`provider_model_name`** 为上游模型 id；**`provider_key_id`** / **`provider_key_label`** / **`provider_key_fingerprint`** 为最终选用 Provider 快照（现为 **provider id / name / api_key 指纹**；0015 前旧行可能仍为历史 key 池 id）。**`request_body`** 为客户端入口侧脱敏 JSON（无提示词正文；长度有上限）。**`upstream_request_body`** 为合并路由 `custom_params` 后、与发往供应商的 wire 体结构对齐的脱敏快照（规则同 `request_body`；迁移前或旧行可能为 `null`）。**`request_protocol`**（入口）与 **`upstream_protocol`**（所选路由实际转发协议）见上文注。升级前列可能为 `null`。
+
+### `GET /admin/request-logs/summary`
+
+按维度精确汇总区间内的请求日志。门户对账、成本监控等核对场景只需要合计，用它代替分页拉全量明细：一次聚合查询，耗时与日志条数无关。权限同 `/admin/request-logs`（`logs.read`）。
+
+| 查询参数 | 说明 |
+|----------|------|
+| `start` / `end` | 必填，带时区的 ISO 8601（如 `2026-10-20T10:00:00.000Z`），半开区间 `[start, end)`，精度到毫秒；`start` 必须早于 `end` |
+| `group_by` | 逗号分隔的维度，默认 `provider`。可选 `provider`、`model`、`user`、`provider_key`、`route_group`、`status`，可任意组合、书写顺序无关；响应按上述固定顺序回显。有重复或未知维度返回 400 |
+| `provider_ids` | 逗号分隔，最多 10 个，匹配其中任一 `provider_id` |
+| `model_id` | 精确匹配 |
+| `model_id_prefix` | `model_id` 前缀；`%`、`_` 和 `\` 按字面量匹配 |
+| `route_group` | 精确匹配 |
+| `status` | 精确匹配 |
+| `include_labels` | `1` 或 `true` 时附带名称快照：`user` → `user_email`，`model` → `model_name`，`provider` → `provider_name`，`provider_key` → `provider_key_label`。只对参与分组的维度输出，取组内 `MAX()`，空为 `null` |
+| `limit` / `offset` | 显式分页，见下 |
+
+没有 `provider_ids`、`model_id`、`model_id_prefix`、`route_group`、`status` 任何一个筛选条件时，区间不得超过 31 天，避免对全表无界聚合。
+
+响应：`{ success, data, group_by, start, end, has_more }`。`data` 每组一行，包含参与分组的键（`provider_id`、`model_id`、`user_id`、`provider_key_id`、`route_group`、`status`，列值为空时为 `null`）、可选的名称快照和下列指标：
+
+| 字段 | 说明 |
+|------|------|
+| `request_count` | 条数 |
+| `success_count` / `error_count` / `incomplete_count` / `cancelled_count` | 对应 `status` 的条数；其他状态只计入 `request_count` |
+| `input_tokens` / `output_tokens` / `cache_read_tokens` / `cache_write_tokens` / `reasoning_tokens` / `total_tokens` | Token 合计，整数 |
+| `standard_cost` / `metered_cost` / `charged_cost` / `charged_wallet_cost` | 金额合计，6 位小数十进制字符串 |
+| `error_metered_cost` / `error_charged_cost` | `status = 'error'` 的日志上 `metered_cost`、`charged_cost` 的合计，已包含在总额里；要「排除失败请求的 `charged_cost`」用 `charged_cost − error_charged_cost` |
+
+所有状态的日志都计入，与明细分页口径一致。
+
+分页：不传 `limit` 时一次返回全部分组，超过 1000 组返回 400，不会静默截断；传 `limit`（1 到 5000）后按分组键排序分页，`offset` 必须与 `limit` 一起使用，`has_more` 为 `true` 表示还有下一页。每一页都会重新执行聚合，组数很多时应优先缩小区间或换更粗的分组，而不是翻很多页。显式分页的 `group_by=provider` 汇总不补零行。
+
+只有不分页、`group_by=provider` 且传了 `provider_ids` 时，请求的**每个** Provider 都有一行，区间内没有日志的所有指标为 0。其他情况只返回有日志的分组。
+
+D1 的 `created_at` 是秒级文本。服务端对整秒边界省略 `.000` 后再按字典序比较，起点所在秒包含、终点所在秒不含，与 Postgres、MySQL 的半开区间结果一致。
+
+`provider_ids` 加时间范围走索引 `(provider_id, created_at)`（迁移 0033），仅按时间范围走 `created_at` 索引；`model`、`route_group`、`status` 等分组没有专用索引，区间越长越慢。老版本网关没有这个路径，调用方应在收到 404 时回退到分页明细。
 
 ### `GET /admin/budget-audit-logs`
 
@@ -1140,4 +1260,10 @@ Admin UI 登录后由 `BusinessTimezoneProvider` 调用，用于时间列展示�
 
 `providers` 与 `modelProviders` 另含 `failover_request_count`、`failover_request_rate`；`failover_rate` 含义不变。归属规则与供应商用量相同：按日志最终 `provider_id` 统计，不代表上游逐次尝试可用率。
 
-`recentErrors` 为所选区间（仍受 180 天上限约束）内最近 10 条 `status = error` 日志，字段与全局请求日志相同。
+这两类行还含与模型、供应商用量相同的首 Token 聚合：`avg_first_reasoning_token_ms`、`avg_first_token_ms`、`avg_effective_ttft_ms`、`avg_reasoning_phase_ms`、`reasoning_ttft_rate`、`content_ttft_rate`。口径见上文 `GET /admin/analytics/models`。没有首 Token 样本时平均值为 `null`。
+
+`recentErrors` 为所选区间（仍受 180 天上限约束）内最近 10 条 `status = error` 日志，字段与全局请求日志相同，不含上述聚合。
+
+### 删除模型的路由约束
+
+`DELETE /admin/models/:id`（公开管理前缀 `/api/admin/models/:id`）仅删除无关联路由的模型。仍有任何路由（包括停用路由）时返回 `409`，不再级联删除路由。需先通过 `GET /admin/routes?model_id=...` 查看引用，并通过路由删除接口逐条移除；不存在的模型返回 `404`。数据库写入时再次检查引用，避免检查之后新建路由被误删；模型标签和空路由池/入口按现有外键级联清理。

@@ -3,7 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { useLocale, useTranslations } from 'next-intl';
+import { providerImportCatalogMatchesQuery } from '@/lib/provider-import-preset';
 import { sortProvidersByKindThenName } from '@/lib/provider-kind';
+import type { ProviderSyncReport } from '@/lib/provider-sync-diff';
 import { useFeedback } from '@/components/feedback';
 import { useReplaceListPageQuery } from '@/lib/use-replace-list-query';
 import {
@@ -31,7 +33,7 @@ import {
 	EMPTY_PROTOCOL_FORM,
 	EMPTY_PROVIDER_FORM,
 	PROVIDER_LIST_FILTERS,
-	parseProviderListFilterParam,
+	parseProviderListFilters,
 } from './types';
 
 function emptyFilterCounts(): Record<ProviderListFilter, number> {
@@ -41,12 +43,14 @@ function emptyFilterCounts(): Record<ProviderListFilter, number> {
 		disabled: 0,
 		pending: 0,
 		no_key: 0,
+		outdated: 0,
 		openai: 0,
 		anthropic: 0,
 		gemini: 0,
 		dashscope: 0,
 		minimax: 0,
 		volcengine: 0,
+		elevenlabs: 0,
 	};
 }
 
@@ -58,18 +62,22 @@ export function useProvidersPageState() {
 	const tCommon = useTranslations('common');
 	const { notify, confirm } = useFeedback();
 	const searchParams = useSearchParams();
-	const [providers, setProviders] = useState<GatewayProvider[]>([]);
+	const [rawProviders, setProviders] = useState<GatewayProvider[]>([]);
+	/** 管理员手动「检查官方更新」的结果；null = 还没检查过。 */
+	const [officialReport, setOfficialReport] = useState<ProviderSyncReport | null>(null);
 	const [isLoading, setIsLoading] = useState(true);
 	const [providerSearch, setProviderSearch] = useState('');
 	const [selectedFilter, setSelectedFilter] = useState<ProviderListFilter>(
 		DEFAULT_PROVIDER_LIST_FILTER
 	);
+	const [selectedProtocol, setSelectedProtocol] = useState<ProviderListFilter>('all');
 	const [showModal, setShowModal] = useState(false);
 	const [editingProvider, setEditingProvider] = useState<GatewayProvider | null>(null);
 	const [duplicateSourceId, setDuplicateSourceId] = useState<string | null>(null);
 	const [formData, setFormData] = useState<ProviderFormData>(EMPTY_PROVIDER_FORM);
 	const [saveError, setSaveError] = useState('');
 	const [isSaving, setIsSaving] = useState(false);
+	const [isApiKeyLoading, setIsApiKeyLoading] = useState(false);
 	const [isDeleting, setIsDeleting] = useState(false);
 	const [copiedId, setCopiedId] = useState<string | null>(null);
 	const [showImportModal, setShowImportModal] = useState(false);
@@ -80,18 +88,15 @@ export function useProvidersPageState() {
 	const [importSelected, setImportSelected] = useState<Record<string, boolean>>({});
 	const [importSubmitting, setImportSubmitting] = useState(false);
 	const [statusTogglingId, setStatusTogglingId] = useState<string | null>(null);
-	const loadedApiKeyRef = useRef<string | null>(null);
+	const apiKeyTouchedRef = useRef(false);
 	const apiKeyLoadGenRef = useRef(0);
 
 	useEffect(() => {
 		const q = searchParams.get('q');
-		if (q !== null) {
-			setProviderSearch(q);
-		}
-		const filterParam = searchParams.get('filter');
-		if (filterParam !== null) {
-			setSelectedFilter(parseProviderListFilterParam(filterParam));
-		}
+		setProviderSearch(q ?? '');
+		const filters = parseProviderListFilters(searchParams.get('filter'), searchParams.get('protocol'));
+		setSelectedFilter(filters.status);
+		setSelectedProtocol(filters.protocol);
 	}, [searchParams]);
 
 	useReplaceListPageQuery(() => {
@@ -101,8 +106,24 @@ export function useProvidersPageState() {
 		if (selectedFilter !== DEFAULT_PROVIDER_LIST_FILTER) {
 			params.set('filter', selectedFilter);
 		}
+		if (selectedProtocol !== 'all') params.set('protocol', selectedProtocol);
 		return params;
-	}, [providerSearch, selectedFilter]);
+	}, [providerSearch, selectedFilter, selectedProtocol]);
+
+	// 差异只在手动检查后才有；把结果合并到卡片，供徽标和「有更新」筛选使用。
+	const providers = useMemo(() => {
+		if (!officialReport) return rawProviders;
+		const counts = new Map<string, number>();
+		for (const group of officialReport.groups) {
+			for (const entry of group.providers) counts.set(entry.provider_id, entry.fields.length);
+		}
+		const orphaned = new Set(officialReport.orphans.map((o) => o.provider_id));
+		return rawProviders.map((provider) => ({
+			...provider,
+			official_update_count: counts.get(provider.id) ?? 0,
+			kind_orphaned: orphaned.has(provider.id),
+		}));
+	}, [rawProviders, officialReport]);
 
 	const customKindLabel = tKind('custom');
 	const orderedProviders = useMemo(
@@ -110,8 +131,8 @@ export function useProvidersPageState() {
 		[providers, locale, customKindLabel],
 	);
 	const searchMatchedProviders = useMemo(
-		() => orderedProviders.filter((provider) => providerMatchesSearch(provider, providerSearch)),
-		[providerSearch, orderedProviders]
+		() => orderedProviders.filter((provider) => providerMatchesSearch(provider, providerSearch) && providerMatchesListFilter(provider, selectedProtocol)),
+		[providerSearch, orderedProviders, selectedProtocol]
 	);
 
 	const filterCounts = useMemo(() => {
@@ -143,7 +164,7 @@ export function useProvidersPageState() {
 	const filteredImportCatalogRows = useMemo(() => {
 		const query = importCatalogSearch.trim().toLowerCase();
 		if (!query) return importCatalogRows;
-		return importCatalogRows.filter((row) => row.name.toLowerCase().includes(query));
+		return importCatalogRows.filter((row) => providerImportCatalogMatchesQuery(row, query));
 	}, [importCatalogSearch, importCatalogRows]);
 
 	const refreshProviders = useCallback(async () => {
@@ -197,8 +218,14 @@ export function useProvidersPageState() {
 		[notify, refreshProviders, tCommon]
 	);
 
+	const handleFormChange = useCallback((next: ProviderFormData) => {
+		if (next.api_key !== formData.api_key) apiKeyTouchedRef.current = true;
+		setFormData(next);
+	}, [formData.api_key]);
+
 	const handleCreate = useCallback(() => {
-		loadedApiKeyRef.current = null;
+		setIsApiKeyLoading(false);
+		apiKeyTouchedRef.current = false;
 		apiKeyLoadGenRef.current += 1;
 		setEditingProvider(null);
 		setDuplicateSourceId(null);
@@ -216,36 +243,40 @@ export function useProvidersPageState() {
 	}, []);
 
 	const handleEdit = useCallback((provider: GatewayProvider) => {
+		setIsApiKeyLoading(true);
 		const loadGen = ++apiKeyLoadGenRef.current;
-		loadedApiKeyRef.current = null;
+		apiKeyTouchedRef.current = false;
 		setEditingProvider(provider);
 		setDuplicateSourceId(null);
 		setFormData({
 			id: provider.id,
 			name: provider.name,
 			...providerToFormData(provider),
-			description: provider.description ?? '',
+			note: provider.note ?? '',
 		});
 		setShowModal(true);
 		setSaveError('');
 		void fetchProviderApiKeyPlaintext(provider.id)
 			.then((apiKey) => {
-				if (apiKeyLoadGenRef.current !== loadGen) return;
-				loadedApiKeyRef.current = apiKey;
+				if (apiKeyLoadGenRef.current !== loadGen || apiKeyTouchedRef.current) return;
 				setFormData((current) => {
-					if (current.id !== provider.id || current.api_key.trim()) return current;
+					if (current.id !== provider.id || apiKeyTouchedRef.current) return current;
 					return { ...current, api_key: apiKey };
 				});
 			})
 			.catch((error) => {
 				if (apiKeyLoadGenRef.current !== loadGen) return;
 				console.error('Load provider API key error:', error);
+			})
+			.finally(() => {
+				if (apiKeyLoadGenRef.current === loadGen) setIsApiKeyLoading(false);
 			});
 	}, []);
 
 	const handleDuplicate = useCallback(
 		(provider: GatewayProvider) => {
-			loadedApiKeyRef.current = null;
+			setIsApiKeyLoading(false);
+			apiKeyTouchedRef.current = false;
 			apiKeyLoadGenRef.current += 1;
 			setEditingProvider(null);
 			setDuplicateSourceId(provider.id);
@@ -255,7 +286,7 @@ export function useProvidersPageState() {
 				...providerToFormData(provider),
 				api_key: '',
 				status: 'disabled',
-				description: provider.description ?? '',
+				note: provider.note ?? '',
 			});
 			setShowModal(true);
 			setSaveError('');
@@ -345,7 +376,7 @@ export function useProvidersPageState() {
 		}
 		setImportSubmitting(true);
 		try {
-			const result = await importProviderPresets(ids);
+			const result = await importProviderPresets(ids, locale);
 			if (result.success) {
 				const { created, failed } = result.data;
 				const failN = failed.length;
@@ -368,11 +399,11 @@ export function useProvidersPageState() {
 		} finally {
 			setImportSubmitting(false);
 		}
-	}, [importSelected, notify, refreshProviders, tImport]);
+	}, [importSelected, locale, notify, refreshProviders, tImport]);
 
 	const handleSave = useCallback(async () => {
 		if (!editingProvider && !formData.api_key.trim()) {
-			setSaveError('API key is required');
+			setSaveError(tModal('apiKeyRequiredError'));
 			return;
 		}
 		if (!editingProvider && !formData.kind.trim()) {
@@ -382,14 +413,11 @@ export function useProvidersPageState() {
 		setSaveError('');
 		setIsSaving(true);
 		try {
-			const unchangedKey =
-				Boolean(editingProvider) &&
-				loadedApiKeyRef.current !== null &&
-				formData.api_key.trim() === loadedApiKeyRef.current;
-			const result = await saveProvider(
-				unchangedKey ? { ...formData, api_key: '' } : formData,
-				editingProvider?.id ?? null
-			);
+			const result = await saveProvider(formData, editingProvider?.id ?? null, {
+				// An untouched field may still be waiting for the reveal request, or its load may have failed.
+				// Omit it in that case; an explicit user edit sends the actual value, including an empty string.
+				updateApiKey: !editingProvider || apiKeyTouchedRef.current,
+			});
 			if (result.success) {
 				setShowModal(false);
 				void refreshProviders();
@@ -398,11 +426,11 @@ export function useProvidersPageState() {
 			}
 		} catch (error) {
 			console.error('Save error:', error);
-			setSaveError('Save failed, please try again');
+			setSaveError(tCommon('saveFailed'));
 		} finally {
 			setIsSaving(false);
 		}
-	}, [editingProvider, formData, refreshProviders, tModal]);
+	}, [editingProvider, formData, refreshProviders, tModal, tCommon]);
 
 	const closeProviderModal = useCallback(() => {
 		if (isSaving || isDeleting) return;
@@ -416,6 +444,8 @@ export function useProvidersPageState() {
 		setProviderSearch,
 		selectedFilter,
 		setSelectedFilter,
+		selectedProtocol,
+		setSelectedProtocol,
 		filterCounts,
 		filteredProviders,
 		copiedId,
@@ -424,9 +454,10 @@ export function useProvidersPageState() {
 		editingProvider,
 		duplicateSourceId,
 		formData,
-		setFormData,
+		handleFormChange,
 		saveError,
 		isSaving,
+		isApiKeyLoading,
 		isDeleting,
 		showImportModal,
 		setShowImportModal,
@@ -452,5 +483,8 @@ export function useProvidersPageState() {
 		runImportSelectedPresets,
 		handleCopyApiKey,
 		handleToggleStatus,
+		refreshProviders,
+		officialReport,
+		setOfficialReport,
 	};
 }

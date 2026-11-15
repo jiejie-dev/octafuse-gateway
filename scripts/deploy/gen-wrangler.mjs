@@ -129,6 +129,7 @@ export const PROXY_RUNTIME_VAR_KEYS = [
 	"STREAM_FIRST_CHUNK_TIMEOUT_MS",
 	"STREAM_IDLE_TIMEOUT_MS",
 	"USAGE_SAFETY_TIMEOUT_MS",
+	"STREAM_HEADERS_TIMEOUT_MS",
 ];
 
 /**
@@ -178,6 +179,11 @@ function generateProxy(names) {
 	writeJson("packages/proxy/wrangler.jsonc", config);
 }
 
+export function collectAdminRuntimeVars(env = process.env) {
+	const proxyUrl = env.GATEWAY_PROXY_URL?.trim();
+	return proxyUrl ? { GATEWAY_PROXY_URL: proxyUrl } : undefined;
+}
+
 function generateAdmin(names) {
 	const base = readBase("packages/admin/wrangler.base.jsonc");
 	const config = {
@@ -198,6 +204,9 @@ function generateAdmin(names) {
 	} else {
 		delete config.routes;
 	}
+
+	const runtimeVars = collectAdminRuntimeVars();
+	if (runtimeVars) config.vars = { ...base.vars, ...runtimeVars };
 
 	writeJson("packages/admin/wrangler.jsonc", config);
 }

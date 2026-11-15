@@ -12,6 +12,8 @@ import {
 	type FirstEventTimeoutOptions,
 } from "./stream-first-event-timeout";
 import type { StreamIdleClockOptions } from "./egress/stream-idle-timeout";
+import type { UpstreamHeadersTimeoutOptions } from "./egress/upstream-fetch-timeout";
+import { DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT_MS } from "./stream-timeout-env";
 import {
 	dispatchOpenAiImageEdits,
 	type NormalizedImageEditRequest,
@@ -38,6 +40,13 @@ import type {
 	MiniMaxJsonPassthroughOperation,
 	MiniMaxJsonPassthroughOptions,
 } from "./egress/minimax-json-passthrough";
+import {
+	dispatchElevenLabsSttPassthrough,
+	dispatchElevenLabsTtsPassthrough,
+	type ElevenLabsPassthroughOptions,
+	type ElevenLabsSttPassthroughRequest,
+	type ElevenLabsTtsPassthroughRequest,
+} from "./egress/elevenlabs-passthrough";
 import type { VolcengineJsonPassthroughOptions } from "./egress/volcengine-json-passthrough";
 import type {
 	GeminiImageAction,
@@ -52,12 +61,26 @@ import {
 	type DashScopeRealtimeDispatchOptions,
 	type DashScopeRealtimeOperation,
 } from "./egress/dashscope-realtime-driver";
+import {
+	dispatchElevenLabsRealtime,
+	type ElevenLabsRealtimeDispatchOptions,
+	type ElevenLabsRealtimeParams,
+} from "./egress/elevenlabs-realtime-driver";
+import type { RealtimeSocket } from "./egress/dashscope-realtime-socket";
+import type { RealtimeUpstreamConnect } from "./egress/dashscope-realtime-session";
 import { dispatchAnthropicRoute } from "./egress/anthropic-driver";
 import { dispatchGeminiRoute } from "./egress/gemini-driver";
+import { dispatchOpenAiEmbeddingsRoute } from "./egress/openai-embeddings-driver";
+import {
+	dispatchGeminiEmbedRoute,
+	type GeminiEmbedAction,
+} from "./egress/gemini-embed-driver";
 import {
 	failoverDispatch,
+	type DispatchAttemptContext,
 	type FailoverDispatchOptions,
 	type ProxyDispatchMeta,
+	type ProxyFailoverResult,
 } from './failover-dispatch';
 import type { GatewayCircuitAlertEvent } from './circuit-alert-types';
 import type { StickyTraceSnapshot } from './provider-sticky-routing';
@@ -136,15 +159,27 @@ function firstEventTimeoutMsFor(
 	return resolveFirstEventTimeoutMs(config.timeoutMs, config.groups, routeGroup);
 }
 
-function textStreamDispatchOptions(
+export function textStreamDispatchOptions(
 	firstEvent: { timeoutMs: number; groups: string[] | "*" },
 	routeGroup: string,
-	options?: FailoverDispatchOptions
-): FirstEventTimeoutOptions & StreamIdleClockOptions {
+	options?: FailoverDispatchOptions,
+	context?: DispatchAttemptContext
+): FirstEventTimeoutOptions & StreamIdleClockOptions & UpstreamHeadersTimeoutOptions {
+	const lastCandidate = context?.canFailover === false;
+	const headersTimeoutMs = options?.headersTimeoutMs;
 	return {
-		firstEventTimeoutMs: firstEventTimeoutMsFor(firstEvent, routeGroup),
+		// 首个真事件超时靠换候选兜底；没有可切换的候选时不启用，由流内首包 / 空闲计时收口。
+		firstEventTimeoutMs: lastCandidate ? 0 : firstEventTimeoutMsFor(firstEvent, routeGroup),
 		firstChunkTimeoutMs: options?.firstChunkTimeoutMs,
 		idleTimeoutMs: options?.idleTimeoutMs,
+		// 部分上游出首个 token 才回响应头；最后一个候选至少等满首包预算，只防挂死连接。
+		headersTimeoutMs:
+			lastCandidate && headersTimeoutMs != null
+				? Math.max(
+						headersTimeoutMs,
+						options?.firstChunkTimeoutMs ?? DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT_MS
+					)
+				: headersTimeoutMs,
 	};
 }
 
@@ -156,6 +191,8 @@ export type AudioSpeechProxyOptions = FailoverDispatchOptions &
 	AudioSpeechDispatchOptions;
 export type DashScopeRealtimeProxyOptions = FailoverDispatchOptions &
 	DashScopeRealtimeDispatchOptions;
+export type ElevenLabsRealtimeProxyOptions = FailoverDispatchOptions &
+	ElevenLabsRealtimeDispatchOptions;
 
 /**
  * 代理 OpenAI Chat Completions：外层 provider 优先级 + 层内 route strategy failover。
@@ -176,9 +213,10 @@ export async function proxyChatCompletions(
 			route,
 			signal,
 			timing?: RequestTimingCollector | null,
-			attempt?: RequestTimingAttempt
+			attempt?: RequestTimingAttempt,
+			context?: DispatchAttemptContext
 		) =>
-			dispatchOpenAiRoute(route, body, signal, timing, attempt, textStreamDispatchOptions(firstEvent, route.routeGroup, options)),
+			dispatchOpenAiRoute(route, body, signal, timing, attempt, textStreamDispatchOptions(firstEvent, route.routeGroup, options, context)),
 		requestSignal,
 		options
 	);
@@ -204,9 +242,10 @@ export async function proxyResponses(
 			route,
 			signal,
 			timing?: RequestTimingCollector | null,
-			attempt?: RequestTimingAttempt
+			attempt?: RequestTimingAttempt,
+			context?: DispatchAttemptContext
 		) =>
-			dispatchOpenAiResponsesRoute(route, body, signal, timing, attempt, textStreamDispatchOptions(firstEvent, route.routeGroup, options)),
+			dispatchOpenAiResponsesRoute(route, body, signal, timing, attempt, textStreamDispatchOptions(firstEvent, route.routeGroup, options, context)),
 		requestSignal,
 		options
 	);
@@ -231,9 +270,10 @@ export async function proxyAnthropicMessages(
 			route,
 			signal,
 			timing?: RequestTimingCollector | null,
-			attempt?: RequestTimingAttempt
+			attempt?: RequestTimingAttempt,
+			context?: DispatchAttemptContext
 		) =>
-			dispatchAnthropicRoute(route, body, signal, timing, attempt, textStreamDispatchOptions(firstEvent, route.routeGroup, options)),
+			dispatchAnthropicRoute(route, body, signal, timing, attempt, textStreamDispatchOptions(firstEvent, route.routeGroup, options, context)),
 		requestSignal,
 		options
 	);
@@ -302,7 +342,7 @@ export async function proxyAudioTranscriptions(
 	return failoverDispatch(
 		repos,
 		routes,
-		["openai", "dashscope", "minimax"],
+		["openai", "dashscope", "minimax", "elevenlabs"],
 		(
 			route,
 			signal,
@@ -333,7 +373,7 @@ export async function proxyAudioSpeech(
 	return failoverDispatch(
 		repos,
 		routes,
-		["openai", "dashscope", "minimax"],
+		["openai", "dashscope", "minimax", "elevenlabs"],
 		(
 			route,
 			signal,
@@ -533,6 +573,54 @@ export async function proxyMiniMaxAsrPassthrough(
 	);
 }
 
+/** 代理 ElevenLabs 原生文本转语音透传（四种变体共用 `audio.speech`）。 */
+export async function proxyElevenLabsTtsPassthrough(
+	repos: GatewayRepositories,
+	routes: RouteResult[],
+	request: ElevenLabsTtsPassthroughRequest,
+	requestSignal?: AbortSignal,
+	options?: AudioTranscriptionProxyOptions & { elevenLabs?: ElevenLabsPassthroughOptions }
+): Promise<ProxyResult> {
+	return failoverDispatch(
+		repos,
+		routes,
+		"elevenlabs",
+		(
+			route,
+			signal,
+			timing?: RequestTimingCollector | null,
+			attempt?: RequestTimingAttempt
+		) =>
+			dispatchElevenLabsTtsPassthrough(route, request, signal, timing, attempt, options?.elevenLabs),
+		requestSignal,
+		options
+	);
+}
+
+/** 代理 ElevenLabs 原生语音转文字透传（multipart，不转 OpenAI transcriptions）。 */
+export async function proxyElevenLabsSttPassthrough(
+	repos: GatewayRepositories,
+	routes: RouteResult[],
+	request: ElevenLabsSttPassthroughRequest,
+	requestSignal?: AbortSignal,
+	options?: AudioTranscriptionProxyOptions & { elevenLabs?: ElevenLabsPassthroughOptions }
+): Promise<ProxyResult> {
+	return failoverDispatch(
+		repos,
+		routes,
+		"elevenlabs",
+		(
+			route,
+			signal,
+			timing?: RequestTimingCollector | null,
+			attempt?: RequestTimingAttempt
+		) =>
+			dispatchElevenLabsSttPassthrough(route, request, signal, timing, attempt, options?.elevenLabs),
+		requestSignal,
+		options
+	);
+}
+
 /** 代理 DashScope 原生实时音频 WebSocket，建连失败时按普通路由规则切换供应商。 */
 export async function proxyDashScopeRealtime(
 	repos: GatewayRepositories,
@@ -564,6 +652,82 @@ export async function proxyDashScopeRealtime(
 	);
 }
 
+/** 代理 ElevenLabs 原生实时 WebSocket（TTS stream-input / 实时转写），建连失败时按普通路由规则切换供应商。 */
+export async function proxyElevenLabsRealtime(
+	repos: GatewayRepositories,
+	routes: RouteResult[],
+	params: ElevenLabsRealtimeParams,
+	requestSignal?: AbortSignal,
+	options?: ElevenLabsRealtimeProxyOptions
+): Promise<ProxyResult> {
+	return failoverDispatch(
+		repos,
+		routes,
+		"elevenlabs",
+		(
+			route,
+			signal,
+			timing?: RequestTimingCollector | null,
+			attempt?: RequestTimingAttempt
+		) => dispatchElevenLabsRealtime(route, params, signal, timing, attempt, options),
+		requestSignal,
+		options
+	);
+}
+
+/**
+ * 延迟连接版本（DashScope inference 新入口）：下游已升级，这里只负责选路由并连上游（含 failover）。
+ * 成功时返回已连上的上游 socket，由调用方交给会话桥接；桥接结束后用 `finishUsage` 回填用量。
+ */
+export async function proxyDashScopeRealtimeDeferred(
+	repos: GatewayRepositories,
+	routes: RouteResult[],
+	operation: DashScopeRealtimeOperation,
+	connectUpstream: RealtimeUpstreamConnect,
+	requestSignal?: AbortSignal,
+	options?: FailoverDispatchOptions
+): Promise<{
+	result: ProxyFailoverResult;
+	upstream: RealtimeSocket | null;
+	finishUsage: (usage: UsageFromStream) => void;
+}> {
+	const opened: { socket: RealtimeSocket | null } = { socket: null };
+	let finishUsage: (usage: UsageFromStream) => void = () => undefined;
+	const usagePromise = new Promise<UsageFromStream>((resolve) => {
+		finishUsage = resolve;
+	});
+	const result = await failoverDispatch(
+		repos,
+		routes,
+		"dashscope",
+		async (
+			route,
+			signal,
+			timing?: RequestTimingCollector | null,
+			attempt?: RequestTimingAttempt
+		) => {
+			const connected = await connectUpstream(route, operation, signal, timing, attempt);
+			if ("response" in connected) {
+				return {
+					response: connected.response,
+					usagePromise: Promise.resolve(EMPTY_USAGE),
+					upstreamRequestId: connected.requestId,
+				};
+			}
+			opened.socket = connected.socket;
+			// 下游已经升级，这里用 200 仅表示“上游已连上”，供 failover 判定成功。
+			return {
+				response: new Response(null, { status: 200 }),
+				usagePromise,
+				upstreamRequestId: connected.requestId,
+			};
+		},
+		requestSignal,
+		options
+	);
+	return { result, upstream: opened.socket, finishUsage };
+}
+
 /**
  * 代理 Gemini `generateContent` / `streamGenerateContent`。
  */
@@ -585,9 +749,58 @@ export async function proxyGeminiContent(
 			route,
 			signal,
 			timing?: RequestTimingCollector | null,
-			attempt?: RequestTimingAttempt
+			attempt?: RequestTimingAttempt,
+			context?: DispatchAttemptContext
 		) =>
-			dispatchGeminiRoute(route, body, action, search, signal, timing, attempt, textStreamDispatchOptions(firstEvent, route.routeGroup, options)),
+			dispatchGeminiRoute(route, body, action, search, signal, timing, attempt, textStreamDispatchOptions(firstEvent, route.routeGroup, options, context)),
+		requestSignal,
+		options
+	);
+}
+
+/** 代理 OpenAI Embeddings（`POST /v1/embeddings`），上游为 OpenAI 兼容 `/embeddings`。 */
+export async function proxyEmbeddings(
+	repos: GatewayRepositories,
+	routes: RouteResult[],
+	body: Record<string, unknown>,
+	requestSignal?: AbortSignal,
+	options?: FailoverDispatchOptions
+): Promise<ProxyResult> {
+	return failoverDispatch(
+		repos,
+		routes,
+		"openai",
+		(
+			route,
+			signal,
+			timing?: RequestTimingCollector | null,
+			attempt?: RequestTimingAttempt
+		) => dispatchOpenAiEmbeddingsRoute(route, body, signal, timing, attempt),
+		requestSignal,
+		options
+	);
+}
+
+/** 代理 Gemini 原生 `embedContent` / `batchEmbedContents`。 */
+export async function proxyGeminiEmbeddings(
+	repos: GatewayRepositories,
+	routes: RouteResult[],
+	action: GeminiEmbedAction,
+	body: Record<string, unknown>,
+	search: string,
+	requestSignal?: AbortSignal,
+	options?: FailoverDispatchOptions
+): Promise<ProxyResult> {
+	return failoverDispatch(
+		repos,
+		routes,
+		"gemini",
+		(
+			route,
+			signal,
+			timing?: RequestTimingCollector | null,
+			attempt?: RequestTimingAttempt
+		) => dispatchGeminiEmbedRoute(route, body, action, search, signal, timing, attempt),
 		requestSignal,
 		options
 	);

@@ -57,6 +57,7 @@ services:
       STREAM_FIRST_CHUNK_TIMEOUT_MS: ${STREAM_FIRST_CHUNK_TIMEOUT_MS:-}
       STREAM_IDLE_TIMEOUT_MS: ${STREAM_IDLE_TIMEOUT_MS:-}
       USAGE_SAFETY_TIMEOUT_MS: ${USAGE_SAFETY_TIMEOUT_MS:-}
+      STREAM_HEADERS_TIMEOUT_MS: ${STREAM_HEADERS_TIMEOUT_MS:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -85,6 +86,8 @@ services:
       DATABASE_DRIVER: postgres
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/octafuse
       PORT: "8789"
+      # Browser-accessible Proxy base URL; optional, without /v1 or /mcp.
+      GATEWAY_PROXY_URL: ${GATEWAY_PROXY_URL:-}
       ADMIN_USERNAME: admin
       ADMIN_PASSWORD: "changeme"
       # 可选加固：已用 HTTPS 访问 Admin 时可取消注释（见 docs/operators/deployment/docker.md §7.3）

@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useProxyBaseUrlInput } from '@/components/proxy-connection-provider';
 import { useLocale, useTranslations } from 'next-intl';
 import { compareProvidersByKindThenName, liveProviderPickerLabel } from '@/lib/provider-kind';
 import type { GatewayProvider } from '@/lib/types';
@@ -8,26 +9,24 @@ import { useFeedback } from '@/components/feedback';
 import { flushSync } from 'react-dom';
 import { miniMaxSpeechObjectUrl } from '@/lib/minimax-speech-preview';
 import { readApiJson } from '@/lib/api-json';
-import { isAudioRouteModel, validateAudioTranscriptionFile } from '@/lib/audio-transcriptions';
-import { isAudioSpeechModel, isAudioTranscriptionModel } from '@octafuse/core/db/model-modalities';
+import { validateAudioTranscriptionFile } from '@/lib/audio-transcriptions';
+import { resolveModelKind } from '@octafuse/core/db/model-kind';
 import {
 	imageRequestMetaFromBody,
-	isImageRouteModel,
 	parseImagesGenerationsResponse,
 	validateEditImageFiles,
 	type ImageOperation,
 	type ImagePreviewItem,
 } from '@/lib/image-generations';
+import { embeddingBodyTemplateFor, joinEmbeddingUsageHint } from '@/lib/embeddings';
 import { inferPlaygroundParseMode, type PlaygroundProtocol } from '@/lib/playground/merge-assistant-text';
 import { previewPlaygroundResponse, readPlaygroundTextStream } from '@/lib/playground/response-preview';
-import {
-	normalizeProtocol,
-	parseLastStreamUsage,
-	tryParseUsageSummary,
-} from '@/lib/playground/usage-parsing';
+import { normalizeProtocol, parseLastStreamUsage, tryParseUsageSummary } from '@/lib/playground/usage-parsing';
 import {
 	buildSimulatorRequest,
 	buildSimulatorDashScopeRealtimeUrl,
+	buildSimulatorElevenLabsRealtimeUrl,
+	withDashScopeRunTaskModel,
 	type SimulatorGeminiAction,
 	type SimulatorProtocol,
 } from '@/lib/simulator/endpoint';
@@ -36,17 +35,29 @@ import {
 	defaultAudioInputModeForDashScopeOperation,
 	isDashScopeRealtimeOperation,
 	openDashScopeRealtimeClient,
-	stopDashScopeRealtimeClient,
 	type DashScopeRealtimeOperation,
 } from '@/lib/dashscope-realtime-client';
+import {
+	defaultAudioInputModeForElevenLabsOperation,
+	elevenLabsRealtimeAudioBlob,
+	elevenLabsRealtimeOutputFormat,
+	extractElevenLabsRealtimeTranscript,
+	isElevenLabsRealtimeOperation,
+	openElevenLabsRealtimeClient,
+	prepareElevenLabsRealtimeRequest,
+	stopRealtimeClient,
+} from '@/lib/elevenlabs-realtime-client';
 import type { AdminKeyListItem, AdminModelRow } from '@/lib/services/admin/types';
 import type { ApiResponse } from '@/lib/types';
 import {
 	DEFAULT_INVOKE_KIND,
 	emptyModelKindCounts,
 	GATEWAY_TOOL_IDS,
+	audioOperationForKind,
+	isAudioKind,
 	isInvokeKind,
-	modelKindFromFlags,
+	isModelKindFilter,
+	normalizeLegacyKindParam,
 	parseGatewayToolId,
 	resolveRequestOperation,
 	type AudioOperation,
@@ -64,15 +75,16 @@ import {
 	LS_INVOKE_KIND,
 	LS_KEY_ID,
 	LS_MODEL_ID,
+	LS_MODEL_KIND,
 	LS_OPENAI_LLM_OPERATION,
 	LS_PROTOCOL,
-	LS_PROXY,
 	LS_ROUTE_GROUP,
 	LS_TOOL_ID,
 	buildModelRoutingString,
 	filterMatchingActiveRoutes,
 	isBodyDirty,
 	listDashScopeAudioClientOperations,
+	listElevenLabsAudioClientOperations,
 	listGatewayTools,
 	listSupportedClientSurfaces,
 	redactHeaders,
@@ -80,9 +92,8 @@ import {
 } from './simulator-utils';
 import type { ResponseMeta, ResponseTab, RouteListRow, SendBlockReason, WirePreview } from './types';
 
-function resolveModelKind(m: AdminModelRow | null | undefined): ModelKindFilter {
-	if (!m) return 'llm';
-	return modelKindFromFlags(isAudioRouteModel(m), isImageRouteModel(m));
+function kindOfModel(m: AdminModelRow | null | undefined): ModelKindFilter {
+	return m ? resolveModelKind(m) : 'llm';
 }
 
 export function useSimulatorPageState() {
@@ -92,7 +103,9 @@ export function useSimulatorPageState() {
 	const locale = useLocale();
 	const { confirm } = useFeedback();
 
-	const [proxyBaseUrl, setProxyBaseUrl] = useState('');
+	const proxyConnection = useProxyBaseUrlInput();
+	const proxyBaseUrl = proxyConnection.value;
+	const setProxyBaseUrl = proxyConnection.setValue;
 	const [protocol, setProtocolState] = useState<SimulatorProtocol>('openai');
 	const [openaiLlmOperation, setOpenaiLlmOperationState] = useState<OpenaiLlmOperation>('chat');
 	const [geminiAction, setGeminiAction] = useState<SimulatorGeminiAction>('streamGenerateContent');
@@ -107,8 +120,9 @@ export function useSimulatorPageState() {
 	const [loadingCatalog, setLoadingCatalog] = useState(true);
 	const [catalogError, setCatalogError] = useState<string | null>(null);
 
-	/** llm|image|audio|tool；tool 时走 `/v1/tools/*`，隐藏 model/route */
+	/** Tool mode uses `/v1/tools/*`; model mode keeps its own last selected type. */
 	const [filterKind, setFilterKind] = useState<InvokeKind>(DEFAULT_INVOKE_KIND);
+	const lastModelKindRef = useRef<ModelKindFilter>('llm');
 	const [filterModel, setFilterModel] = useState('');
 	const [selectedModelId, setSelectedModelId] = useState('');
 	const [selectedToolId, setSelectedToolId] = useState<GatewayToolId>(GATEWAY_TOOL_IDS[0] ?? 'web-search');
@@ -147,12 +161,36 @@ export function useSimulatorPageState() {
 	const [usageHint, setUsageHint] = useState<string | null>(null);
 	const [wirePreview, setWirePreview] = useState<WirePreview | null>(null);
 	const [sentWireSnapshot, setSentWireSnapshot] = useState('');
-	const [wireOpen, setWireOpen] = useState(false);
 	const [responseTab, setResponseTab] = useState<ResponseTab>('merged');
 	const [imagePreviews, setImagePreviews] = useState<ImagePreviewItem[]>([]);
 	const [audioPreviewUrl, setAudioPreviewUrl] = useState<string | null>(null);
 	const realtimeAudioChunksRef = useRef<ArrayBuffer[]>([]);
 	const [hydrated, setHydrated] = useState(false);
+
+	// A response belongs to the execution target, not a later selection in the editor.
+	useEffect(() => {
+		setResponseMeta(null);
+		setResponseText('');
+		setUsageHint(null);
+		setImagePreviews([]);
+		setAudioPreviewUrl(null);
+		setWirePreview(null);
+		setBodyError(null);
+		setInfoHint(null);
+	}, [
+		proxyBaseUrl,
+		selectedKeyId,
+		filterKind,
+		selectedModelId,
+		selectedToolId,
+		routeGroup,
+		protocol,
+		openaiLlmOperation,
+		geminiAction,
+		imageOperation,
+		dashScopeRealtimeOperation,
+	]);
+	const keyLoadSequence = useRef(0);
 
 	const streamEndRef = useRef<HTMLSpanElement>(null);
 	const mergedStreamEndRef = useRef<HTMLSpanElement>(null);
@@ -169,21 +207,20 @@ export function useSimulatorPageState() {
 
 	const routedModels = useMemo(
 		() => models.filter((m) => modelIdsWithActiveRouter.has(m.id)),
-		[models, modelIdsWithActiveRouter],
+		[models, modelIdsWithActiveRouter]
 	);
 
 	const kindCounts = useMemo(() => {
 		const counts = { ...emptyModelKindCounts(), tool: GATEWAY_TOOLS.length };
 		for (const m of routedModels) {
-			counts[resolveModelKind(m)] += 1;
+			counts[kindOfModel(m)] += 1;
 		}
 		return counts;
 	}, [routedModels]);
 
 	const modelsInKind = useMemo(
-		() =>
-			isToolKind ? [] : routedModels.filter((m) => resolveModelKind(m) === (filterKind as ModelKindFilter)),
-		[routedModels, filterKind, isToolKind],
+		() => (isToolKind ? [] : routedModels.filter((m) => kindOfModel(m) === (filterKind as ModelKindFilter))),
+		[routedModels, filterKind, isToolKind]
 	);
 
 	const filteredModels = useMemo(() => {
@@ -193,13 +230,15 @@ export function useSimulatorPageState() {
 			(m) =>
 				m.id.toLowerCase().includes(q) ||
 				(m.display_name ?? '').toLowerCase().includes(q) ||
-				m.vendor.toLowerCase().includes(q),
+				m.vendor.toLowerCase().includes(q)
 		);
 	}, [modelsInKind, filterModel]);
 
 	const setFilterKindAndClear = useCallback(
 		(next: InvokeKind) => {
 			if (next === filterKind) return;
+			if (next !== 'tool') lastModelKindRef.current = next;
+			else if (filterKind !== 'tool') lastModelKindRef.current = filterKind;
 			setFilterKind(next);
 			setFilterModel('');
 			setSelectedModelId('');
@@ -207,23 +246,31 @@ export function useSimulatorPageState() {
 			if (next === 'tool') {
 				setBodyText(bodyTemplateForTool(selectedToolId));
 				setBodyError(null);
-			} else if (filterKind === 'tool') {
+			} else {
 				setBodyText(
 					bodyTemplateForSelection(
 						protocol,
 						next === 'image',
 						imageOperation,
-						next === 'audio' ? 'transcriptions' : null,
+						next === 'asr' ? 'transcriptions' : next === 'tts' ? 'speech' : null,
 						undefined,
 						undefined,
 						undefined,
-						next === 'llm' ? openaiLlmOperation : 'chat',
-					),
+						next === 'llm' ? openaiLlmOperation : 'chat'
+					)
 				);
 				setBodyError(null);
 			}
 		},
-		[filterKind, selectedToolId, protocol, imageOperation, openaiLlmOperation],
+		[filterKind, selectedToolId, protocol, imageOperation, openaiLlmOperation]
+	);
+
+	const setSimulatorMode = useCallback(
+		(mode: 'models' | 'tools') => {
+			if (sending) return;
+			setFilterKindAndClear(mode === 'tools' ? 'tool' : lastModelKindRef.current);
+		},
+		[sending, setFilterKindAndClear]
 	);
 
 	const selectTool = useCallback((id: string) => {
@@ -246,53 +293,68 @@ export function useSimulatorPageState() {
 	}, [routes, selectedModelId]);
 
 	const selectedModel = useMemo(
-		() => models.find((m) => m.id === selectedModelId) ?? null,
-		[models, selectedModelId],
+		() => (isToolKind ? null : models.find((m) => m.id === selectedModelId) ?? null),
+		[models, selectedModelId, isToolKind]
 	);
 
-	const selectedModelIsImage = useMemo(
-		() => (selectedModel ? isImageRouteModel(selectedModel) : false),
-		[selectedModel],
+	// Before a model is selected, use the active category for templates and controls too.
+	const selectedModelKind = useMemo(
+		() => (selectedModel ? kindOfModel(selectedModel) : isToolKind ? 'llm' : (filterKind as ModelKindFilter)),
+		[selectedModel, filterKind, isToolKind]
 	);
+	const selectedModelIsImage = selectedModelKind === 'image';
+	const selectedModelIsEmbedding = selectedModelKind === 'embedding';
 
-	const selectedAudioOperation = useMemo<AudioOperation | null>(() => {
-		if (!selectedModel) return null;
-		if (isAudioSpeechModel(selectedModel)) return 'speech';
-		if (isAudioTranscriptionModel(selectedModel)) return 'transcriptions';
-		return null;
-	}, [selectedModel]);
+	const selectedAudioOperation = useMemo<AudioOperation | null>(
+		() => (isAudioKind(selectedModelKind) ? audioOperationForKind(selectedModelKind) : null),
+		[selectedModelKind]
+	);
 
 	const selectedModelIsAudio = selectedAudioOperation != null;
 	const realtimeOperationOptions = useMemo(
 		() =>
 			selectedModelId && selectedAudioOperation
-				? listDashScopeAudioClientOperations(routes, selectedModelId, routeGroup, selectedAudioOperation)
+				? protocol === 'elevenlabs'
+					? listElevenLabsAudioClientOperations(routes, selectedModelId, routeGroup, selectedAudioOperation)
+					: listDashScopeAudioClientOperations(routes, selectedModelId, routeGroup, selectedAudioOperation)
 				: [],
-		[routes, selectedModelId, routeGroup, selectedAudioOperation],
+		[routes, selectedModelId, routeGroup, selectedAudioOperation, protocol]
 	);
-	const selectedDashScopeRealtimeOperation = useMemo(() => {
-		if (protocol !== 'dashscope' || selectedAudioOperation == null) return null;
+	const selectedRealtimeOperation = useMemo(() => {
+		if ((protocol !== 'dashscope' && protocol !== 'elevenlabs') || selectedAudioOperation == null) return null;
 		if (dashScopeRealtimeOperation && realtimeOperationOptions.includes(dashScopeRealtimeOperation)) {
 			return dashScopeRealtimeOperation;
 		}
 		// 没有匹配路由时不能虚构默认 operation，否则浏览器只会得到无法解释的握手错误。
 		return realtimeOperationOptions[0] ?? null;
 	}, [protocol, selectedAudioOperation, dashScopeRealtimeOperation, realtimeOperationOptions]);
-	const selectedCanUseMicrophone =
-		selectedDashScopeRealtimeOperation?.startsWith('audio.transcriptions.realtime.') ?? false;
+	/** ElevenLabs 实时路由（`audio.*.realtime`）；HTTP 透传不算。 */
+	const selectedElevenLabsRealtimeOperation =
+		protocol === 'elevenlabs' && selectedRealtimeOperation && isElevenLabsRealtimeOperation(selectedRealtimeOperation)
+			? selectedRealtimeOperation
+			: null;
+	// DashScope 实时 ASR 为 `audio.transcriptions.realtime.*`，ElevenLabs 为 `audio.transcriptions.realtime`。
+	const selectedCanUseMicrophone = selectedRealtimeOperation?.startsWith('audio.transcriptions.realtime') ?? false;
 	const setDashScopeRealtimeOperationForSelection = useCallback(
 		(operation: string) => {
 			if (!realtimeOperationOptions.includes(operation)) {
 				return;
 			}
 			setDashScopeRealtimeOperation(operation);
+			if (protocol === 'elevenlabs' && selectedAudioOperation) {
+				setBodyText(
+					bodyTemplateForSelection('elevenlabs', false, 'generations', selectedAudioOperation, undefined, operation)
+				);
+				setBodyError(null);
+				return;
+			}
 			if (protocol === 'dashscope' && selectedAudioOperation) {
 				const providerModelName = filterMatchingActiveRoutes(
 					routes,
 					selectedModelId,
 					routeGroup,
 					'dashscope',
-					operation,
+					operation
 				)[0]?.provider_model_name;
 				setBodyText(
 					bodyTemplateForSelection(
@@ -302,21 +364,22 @@ export function useSimulatorPageState() {
 						selectedAudioOperation,
 						undefined,
 						operation as DashScopeRealtimeOperation,
-						providerModelName,
-					),
+						providerModelName
+					)
 				);
 				setBodyError(null);
 			}
 		},
-		[protocol, selectedAudioOperation, realtimeOperationOptions, routes, selectedModelId, routeGroup],
+		[protocol, selectedAudioOperation, realtimeOperationOptions, routes, selectedModelId, routeGroup]
 	);
 	const selectedUsesDashScopeHttpAsr =
-		selectedDashScopeRealtimeOperation === 'audio.transcriptions.multimodal' ||
-		selectedDashScopeRealtimeOperation === 'audio.transcriptions.async' ||
-		selectedDashScopeRealtimeOperation === 'audio.speech' ||
-		selectedDashScopeRealtimeOperation === 'audio.speech.stream' ||
-		selectedDashScopeRealtimeOperation === 'audio.speech.multimodal';
-	/** DashScope 实时 ASR 的麦克风模式不需要上传文件；发送和按钮校验共用这个判定。 */
+		protocol === 'dashscope' &&
+		(selectedRealtimeOperation === 'audio.transcriptions.multimodal' ||
+			selectedRealtimeOperation === 'audio.transcriptions.async' ||
+			selectedRealtimeOperation === 'audio.speech' ||
+			selectedRealtimeOperation === 'audio.speech.stream' ||
+			selectedRealtimeOperation === 'audio.speech.multimodal');
+	/** DashScope / ElevenLabs 实时 ASR 的麦克风模式不需要上传文件；发送和按钮校验共用这个判定。 */
 	const usesDashScopeMicrophone = selectedCanUseMicrophone && audioInputMode === 'microphone';
 
 	const modelRoutingString = useMemo(() => {
@@ -326,13 +389,12 @@ export function useSimulatorPageState() {
 
 	const requestOperation = isToolKind
 		? null
-		: protocol === 'dashscope' && selectedDashScopeRealtimeOperation
-		? selectedDashScopeRealtimeOperation
+		: (protocol === 'dashscope' || protocol === 'elevenlabs') && selectedRealtimeOperation
+		? selectedRealtimeOperation
 		: resolveRequestOperation({
 				kind: filterKind,
 				protocol,
 				imageOperation,
-				audioOperation: selectedAudioOperation ?? undefined,
 				geminiAction,
 				llmOperation: protocol === 'openai' ? openaiLlmOperation : undefined,
 		  });
@@ -340,14 +402,8 @@ export function useSimulatorPageState() {
 		() =>
 			isToolKind
 				? []
-				: filterMatchingActiveRoutes(
-						routes,
-						selectedModelId,
-						routeGroup,
-						protocol,
-						requestOperation ?? undefined,
-				  ),
-		[routes, selectedModelId, routeGroup, protocol, requestOperation, isToolKind],
+				: filterMatchingActiveRoutes(routes, selectedModelId, routeGroup, protocol, requestOperation ?? undefined),
+		[routes, selectedModelId, routeGroup, protocol, requestOperation, isToolKind]
 	);
 	const customKindLabel = tKind('custom');
 	const providerLabelFor = useCallback(
@@ -356,26 +412,30 @@ export function useSimulatorPageState() {
 			if (provider) return liveProviderPickerLabel(provider, locale, customKindLabel, route.provider_id);
 			return (route.provider_name ?? '').trim() || route.provider_id;
 		},
-		[providersById, locale, customKindLabel],
+		[providersById, locale, customKindLabel]
 	);
 	const matchingRoutesForDisplay = useMemo(
 		() =>
 			[...matchingRoutes].sort((a, b) =>
 				compareProvidersByKindThenName(
-					providersById.get(a.provider_id) ?? { name: a.provider_name ?? a.provider_id },
-					providersById.get(b.provider_id) ?? { name: b.provider_name ?? b.provider_id },
+					providersById.get(a.provider_id) ?? {
+						name: a.provider_name ?? a.provider_id,
+					},
+					providersById.get(b.provider_id) ?? {
+						name: b.provider_name ?? b.provider_id,
+					},
 					locale,
-					customKindLabel,
-				),
+					customKindLabel
+				)
 			),
-		[matchingRoutes, providersById, locale, customKindLabel],
+		[matchingRoutes, providersById, locale, customKindLabel]
 	);
 	const supportedSurfaces = useMemo(
 		() =>
 			isToolKind
 				? listSupportedClientSurfaces([], '', '')
 				: listSupportedClientSurfaces(routes, selectedModelId, routeGroup),
-		[isToolKind, routes, selectedModelId, routeGroup],
+		[isToolKind, routes, selectedModelId, routeGroup]
 	);
 	const selectedDashScopeTtsProviderModelName = useMemo(() => {
 		if (selectedAudioOperation === 'speech' || (selectedModelIsImage && !selectedModelIsAudio)) {
@@ -383,6 +443,7 @@ export function useSimulatorPageState() {
 				matchingRoutes.find((candidate) => candidate.upstream_protocol === protocol)?.provider_model_name ??
 				matchingRoutes.find((candidate) => candidate.upstream_protocol === 'dashscope')?.provider_model_name ??
 				matchingRoutes.find((candidate) => candidate.upstream_protocol === 'minimax')?.provider_model_name ??
+				matchingRoutes.find((candidate) => candidate.upstream_protocol === 'elevenlabs')?.provider_model_name ??
 				matchingRoutes[0]?.provider_model_name
 			);
 		}
@@ -396,7 +457,13 @@ export function useSimulatorPageState() {
 			if (!selectedToolId) return 'tool';
 		} else {
 			if (!selectedModelId) return 'model';
-			if (selectedModelIsAudio && protocol !== 'openai' && protocol !== 'dashscope' && protocol !== 'minimax') {
+			if (
+				selectedModelIsAudio &&
+				protocol !== 'openai' &&
+				protocol !== 'dashscope' &&
+				protocol !== 'minimax' &&
+				protocol !== 'elevenlabs'
+			) {
 				return 'audioProtocol';
 			}
 			if (
@@ -413,7 +480,7 @@ export function useSimulatorPageState() {
 			if (matchingRoutes.length === 0) return 'route';
 			if (
 				selectedAudioOperation === 'transcriptions' &&
-				(protocol === 'openai' || protocol === 'dashscope' || protocol === 'minimax')
+				(protocol === 'openai' || protocol === 'dashscope' || protocol === 'minimax' || protocol === 'elevenlabs')
 			) {
 				const fileUrl = (() => {
 					try {
@@ -428,12 +495,7 @@ export function useSimulatorPageState() {
 					if (!validated.ok) return 'audioFile';
 				}
 			}
-			if (
-				selectedModelIsImage &&
-				!selectedModelIsAudio &&
-				protocol === 'openai' &&
-				imageOperation === 'edits'
-			) {
+			if (selectedModelIsImage && !selectedModelIsAudio && protocol === 'openai' && imageOperation === 'edits') {
 				const validated = validateEditImageFiles(editFiles);
 				if (!validated.ok) return 'editImages';
 			}
@@ -517,11 +579,30 @@ export function useSimulatorPageState() {
 		}
 		try {
 			const audioOperation =
-				!isToolKind && (protocol === 'openai' || protocol === 'dashscope' || protocol === 'minimax')
+				!isToolKind &&
+				(protocol === 'openai' || protocol === 'dashscope' || protocol === 'minimax' || protocol === 'elevenlabs')
 					? selectedAudioOperation
 					: null;
+			if (selectedElevenLabsRealtimeOperation && audioOperation) {
+				const prepared = prepareElevenLabsRealtimeRequest(selectedElevenLabsRealtimeOperation, bodyObj);
+				const url = buildSimulatorElevenLabsRealtimeUrl({
+					baseUrl: parsed.base,
+					modelForRouting: routing,
+					operation: selectedElevenLabsRealtimeOperation,
+					voiceId: prepared.voiceId,
+					query: prepared.query,
+				});
+				return {
+					method: 'WebSocket',
+					url,
+					headers: {
+						'Sec-WebSocket-Protocol': 'octafuse-api-key.***',
+					},
+					bodyText: JSON.stringify({ first_frame: prepared.initFrame, text: prepared.text }, null, 2),
+				};
+			}
 			if (protocol === 'dashscope' && audioOperation && !selectedUsesDashScopeHttpAsr) {
-				const operation = selectedDashScopeRealtimeOperation;
+				const operation = selectedRealtimeOperation;
 				if (!operation) return null;
 				const url = buildSimulatorDashScopeRealtimeUrl({
 					baseUrl: parsed.base,
@@ -534,7 +615,7 @@ export function useSimulatorPageState() {
 					headers: {
 						'Sec-WebSocket-Protocol': 'octafuse-api-key.***',
 					},
-					bodyText: JSON.stringify(bodyObj, null, 2),
+					bodyText: JSON.stringify(withDashScopeRunTaskModel(bodyObj, operation, routing), null, 2),
 				};
 			}
 			const useImages =
@@ -554,9 +635,7 @@ export function useSimulatorPageState() {
 				apiKey: revealedSk,
 				audioOperation: audioOperation ?? undefined,
 				audioFile: audioOperation === 'transcriptions' ? audioFile : undefined,
-				dashscopeRequestOperation: selectedUsesDashScopeHttpAsr
-					? selectedDashScopeRealtimeOperation ?? undefined
-					: undefined,
+				dashscopeRequestOperation: selectedUsesDashScopeHttpAsr ? selectedRealtimeOperation ?? undefined : undefined,
 				imageOperation: useImages ? imageOperation : undefined,
 				editImages: useImages && imageOperation === 'edits' ? editFiles : undefined,
 			});
@@ -585,7 +664,8 @@ export function useSimulatorPageState() {
 		selectedModelIsImage,
 		selectedModelIsAudio,
 		selectedAudioOperation,
-		selectedDashScopeRealtimeOperation,
+		selectedRealtimeOperation,
+		selectedElevenLabsRealtimeOperation,
 		imageOperation,
 		editFiles,
 		audioFile,
@@ -601,18 +681,16 @@ export function useSimulatorPageState() {
 				responseText,
 				responseProtocol,
 				responseMeta?.contentType ?? null,
-				!sending && !interrupted,
+				!sending && !interrupted
 			),
-		[responseText, responseProtocol, responseMeta?.contentType, sending, interrupted],
+		[responseText, responseProtocol, responseMeta?.contentType, sending, interrupted]
 	);
 
 	const { mergedReasoningDisplay, mergedBodyDisplay } = useMemo(() => {
 		const hasRaw = responseText.trim().length > 0;
 		const p = mergedAssistantParts;
 		const reasoningDisplay =
-			p.reasoning ||
-			(sending && hasRaw ? t('receiving') : '') ||
-			(!sending && hasRaw && !p.reasoning ? '—' : '');
+			p.reasoning || (sending && hasRaw ? t('receiving') : '') || (!sending && hasRaw && !p.reasoning ? '—' : '');
 		const bodyDisplay =
 			p.body ||
 			(sending && hasRaw ? t('receiving') : '') ||
@@ -642,8 +720,6 @@ export function useSimulatorPageState() {
 
 	useEffect(() => {
 		try {
-			const u = localStorage.getItem(LS_PROXY);
-			if (u) setProxyBaseUrl(u);
 			const p = localStorage.getItem(LS_PROTOCOL);
 			const llmOpRaw = localStorage.getItem(LS_OPENAI_LLM_OPERATION);
 			const llmOp: OpenaiLlmOperation = llmOpRaw === 'responses' ? 'responses' : 'chat';
@@ -654,43 +730,27 @@ export function useSimulatorPageState() {
 				setProtocolState(p);
 				setBodyText(
 					p === 'openai'
-						? bodyTemplateForSelection(
-								'openai',
-								false,
-								'generations',
-								null,
-								undefined,
-								undefined,
-								undefined,
-								llmOp,
-						  )
-						: BODY_TEMPLATES[p],
+						? bodyTemplateForSelection('openai', false, 'generations', null, undefined, undefined, undefined, llmOp)
+						: BODY_TEMPLATES[p]
 				);
 			} else if (llmOp === 'responses') {
 				setBodyText(
-					bodyTemplateForSelection(
-						'openai',
-						false,
-						'generations',
-						null,
-						undefined,
-						undefined,
-						undefined,
-						llmOp,
-					),
+					bodyTemplateForSelection('openai', false, 'generations', null, undefined, undefined, undefined, llmOp)
 				);
 			}
-			const kindRaw = localStorage.getItem(LS_INVOKE_KIND);
+			const savedModelKind = localStorage.getItem(LS_MODEL_KIND);
+			if (savedModelKind && isModelKindFilter(savedModelKind)) lastModelKindRef.current = savedModelKind;
+			const storedKind = localStorage.getItem(LS_INVOKE_KIND);
+			const kindRaw = storedKind ? normalizeLegacyKindParam(storedKind) : storedKind;
 			if (kindRaw && isInvokeKind(kindRaw)) {
 				setFilterKind(kindRaw);
+				if (kindRaw !== 'tool') lastModelKindRef.current = kindRaw;
 			}
 			const toolRaw = localStorage.getItem(LS_TOOL_ID);
 			const toolParsed = parseGatewayToolId(toolRaw);
-			if (toolParsed) {
-				setSelectedToolId(toolParsed);
-				if (kindRaw === 'tool') {
-					setBodyText(bodyTemplateForTool(toolParsed));
-				}
+			if (toolParsed) setSelectedToolId(toolParsed);
+			if (kindRaw === 'tool') {
+				setBodyText(bodyTemplateForTool(toolParsed ?? GATEWAY_TOOL_IDS[0] ?? 'web-search'));
 			}
 			const mid = localStorage.getItem(LS_MODEL_ID);
 			if (mid) setSelectedModelId(mid);
@@ -703,15 +763,6 @@ export function useSimulatorPageState() {
 		}
 		setHydrated(true);
 	}, []);
-
-	useEffect(() => {
-		if (!hydrated) return;
-		try {
-			localStorage.setItem(LS_PROXY, proxyBaseUrl);
-		} catch {
-			// ignore
-		}
-	}, [proxyBaseUrl, hydrated]);
 
 	useEffect(() => {
 		if (!hydrated) return;
@@ -764,6 +815,10 @@ export function useSimulatorPageState() {
 		if (!hydrated) return;
 		try {
 			localStorage.setItem(LS_INVOKE_KIND, filterKind);
+			if (filterKind !== 'tool') {
+				lastModelKindRef.current = filterKind;
+				localStorage.setItem(LS_MODEL_KIND, filterKind);
+			}
 		} catch {
 			// ignore
 		}
@@ -841,19 +896,25 @@ export function useSimulatorPageState() {
 		if (!selectedModelId || models.length === 0) return;
 		const m = models.find((x) => x.id === selectedModelId);
 		if (!m) return;
-		const k = resolveModelKind(m);
+		const k = kindOfModel(m);
 		if (k !== filterKind) {
 			setFilterKind(k);
 		}
 	}, [models, selectedModelId, filterKind, isToolKind]);
 
-	const prevSelectedSpecialKindRef = useRef<'none' | 'image' | 'audio'>('none');
+	const prevSelectedSpecialKindRef = useRef<'none' | 'image' | 'audio' | 'embedding'>('none');
 
 	/** Image / Audio models: force openai + kind template; leaving restores chat template. */
 	useEffect(() => {
+		if (isToolKind) {
+			prevSelectedSpecialKindRef.current = 'none';
+			return;
+		}
 		if (selectedAudioOperation) {
 			const audioProtocol =
-				protocol === 'dashscope' || protocol === 'minimax' ? protocol : ('openai' as const);
+				protocol === 'dashscope' || protocol === 'minimax' || protocol === 'elevenlabs'
+					? protocol
+					: ('openai' as const);
 			if (protocol !== audioProtocol) setProtocolState(audioProtocol);
 			setBodyText(
 				bodyTemplateForSelection(
@@ -862,17 +923,33 @@ export function useSimulatorPageState() {
 					'generations',
 					selectedAudioOperation,
 					undefined,
-					selectedDashScopeRealtimeOperation,
-					selectedDashScopeTtsProviderModelName,
-				),
+					selectedRealtimeOperation,
+					selectedDashScopeTtsProviderModelName
+				)
 			);
 			setBodyError(null);
 			setImagePreviews([]);
 			setAudioPreviewUrl(null);
 			setEditFiles([]);
 			setAudioFile(null);
-			setAudioInputMode(defaultAudioInputModeForDashScopeOperation(selectedDashScopeRealtimeOperation));
+			setAudioInputMode(
+				protocol === 'elevenlabs'
+					? defaultAudioInputModeForElevenLabsOperation(selectedRealtimeOperation)
+					: defaultAudioInputModeForDashScopeOperation(selectedRealtimeOperation)
+			);
 			prevSelectedSpecialKindRef.current = 'audio';
+			return;
+		}
+		if (selectedModelIsEmbedding) {
+			const embeddingProtocol = protocol === 'gemini' ? 'gemini' : ('openai' as const);
+			if (protocol !== embeddingProtocol) setProtocolState(embeddingProtocol);
+			setBodyText(embeddingBodyTemplateFor({ protocol: embeddingProtocol }));
+			setBodyError(null);
+			setImagePreviews([]);
+			setAudioPreviewUrl(null);
+			setEditFiles([]);
+			setAudioFile(null);
+			prevSelectedSpecialKindRef.current = 'embedding';
 			return;
 		}
 		if (selectedModelIsImage) {
@@ -892,8 +969,8 @@ export function useSimulatorPageState() {
 					selectedDashScopeTtsProviderModelName,
 					'chat',
 					undefined,
-					selectedModelId,
-				),
+					selectedModelId
+				)
 			);
 			setBodyError(null);
 			setImagePreviews([]);
@@ -915,8 +992,8 @@ export function useSimulatorPageState() {
 					undefined,
 					undefined,
 					undefined,
-					openaiLlmOperation,
-				),
+					openaiLlmOperation
+				)
 			);
 			setBodyError(null);
 			setImagePreviews([]);
@@ -926,21 +1003,21 @@ export function useSimulatorPageState() {
 	}, [
 		selectedModelId,
 		selectedModelIsImage,
+		selectedModelIsEmbedding,
 		selectedAudioOperation,
-		selectedDashScopeRealtimeOperation,
+		selectedRealtimeOperation,
 		selectedDashScopeTtsProviderModelName,
 		matchingRoutes,
 		protocol,
 		imageOperation,
 		openaiLlmOperation,
 		setAudioInputMode,
+		isToolKind,
 	]);
 
 	useEffect(() => {
 		if (isToolKind || !selectedModelId || supportedSurfaces.protocols.length === 0) return;
-		const nextProtocol = supportedSurfaces.protocols.includes(protocol)
-			? protocol
-			: supportedSurfaces.protocols[0];
+		const nextProtocol = supportedSurfaces.protocols.includes(protocol) ? protocol : supportedSurfaces.protocols[0];
 		const nextOpenaiOp =
 			nextProtocol === 'openai' &&
 			supportedSurfaces.openaiLlmOperations.length > 0 &&
@@ -966,10 +1043,10 @@ export function useSimulatorPageState() {
 				nextImageOp,
 				nextProtocol === 'openai' || nextProtocol === 'dashscope' ? selectedAudioOperation : null,
 				undefined,
-				nextProtocol === 'dashscope' ? selectedDashScopeRealtimeOperation : null,
+				nextProtocol === 'dashscope' ? selectedRealtimeOperation : null,
 				selectedDashScopeTtsProviderModelName,
-				nextProtocol === 'openai' ? nextOpenaiOp : 'chat',
-			),
+				nextProtocol === 'openai' ? nextOpenaiOp : 'chat'
+			)
 		);
 		setBodyError(null);
 	}, [
@@ -981,7 +1058,7 @@ export function useSimulatorPageState() {
 		imageOperation,
 		selectedModelIsImage,
 		selectedAudioOperation,
-		selectedDashScopeRealtimeOperation,
+		selectedRealtimeOperation,
 		selectedDashScopeTtsProviderModelName,
 	]);
 
@@ -1001,8 +1078,8 @@ export function useSimulatorPageState() {
 						selectedDashScopeTtsProviderModelName,
 						'chat',
 						undefined,
-						selectedModelId,
-					),
+						selectedModelId
+					)
 				);
 				setBodyError(null);
 			}
@@ -1010,10 +1087,11 @@ export function useSimulatorPageState() {
 				setEditFiles([]);
 			}
 		},
-		[imageOperation, selectedModelIsImage, protocol, selectedDashScopeTtsProviderModelName, selectedModelId],
+		[imageOperation, selectedModelIsImage, protocol, selectedDashScopeTtsProviderModelName, selectedModelId]
 	);
 
 	const loadKeys = useCallback(async () => {
+		const sequence = ++keyLoadSequence.current;
 		setLoadingKeys(true);
 		setKeysError(null);
 		try {
@@ -1024,6 +1102,7 @@ export function useSimulatorPageState() {
 			if (filterKeyEmail.trim()) sp.set('email', filterKeyEmail.trim());
 			const res = await fetch(`/api/admin/keys?${sp.toString()}`);
 			const data = await readApiJson<AdminKeyListItem[]>(res);
+			if (sequence !== keyLoadSequence.current) return;
 			if (data.success && Array.isArray(data.data) && typeof data.total === 'number') {
 				setKeys(data.data);
 				setKeysTotal(data.total);
@@ -1031,9 +1110,10 @@ export function useSimulatorPageState() {
 				setKeysError(data.message ?? tCommon('failedToLoadApiKeys'));
 			}
 		} catch (e) {
+			if (sequence !== keyLoadSequence.current) return;
 			setKeysError(e instanceof Error ? e.message : tCommon('failedToLoadApiKeys'));
 		} finally {
-			setLoadingKeys(false);
+			if (sequence === keyLoadSequence.current) setLoadingKeys(false);
 		}
 	}, [filterKeyEmail, tCommon]);
 
@@ -1077,13 +1157,12 @@ export function useSimulatorPageState() {
 		(next: SimulatorProtocol) => {
 			setProtocolState(next);
 			const nextRequestOperation =
-				next === 'dashscope' && selectedDashScopeRealtimeOperation
-					? selectedDashScopeRealtimeOperation
+				next === 'dashscope' && selectedRealtimeOperation
+					? selectedRealtimeOperation
 					: resolveRequestOperation({
 							kind: filterKind,
 							protocol: next,
 							imageOperation,
-							audioOperation: selectedAudioOperation ?? undefined,
 							geminiAction,
 							llmOperation: next === 'openai' ? openaiLlmOperation : undefined,
 					  });
@@ -1092,12 +1171,13 @@ export function useSimulatorPageState() {
 				selectedModelId,
 				routeGroup,
 				next,
-				nextRequestOperation ?? undefined,
+				nextRequestOperation ?? undefined
 			);
 			const providerModelName =
 				matched.find((candidate) => candidate.upstream_protocol === next)?.provider_model_name ??
 				matched.find((candidate) => candidate.upstream_protocol === 'dashscope')?.provider_model_name ??
 				matched.find((candidate) => candidate.upstream_protocol === 'minimax')?.provider_model_name ??
+				matched.find((candidate) => candidate.upstream_protocol === 'elevenlabs')?.provider_model_name ??
 				matched[0]?.provider_model_name;
 			setBodyText(
 				bodyTemplateForSelection(
@@ -1110,21 +1190,23 @@ export function useSimulatorPageState() {
 							next === 'volcengine' ||
 							next === 'gemini'),
 					imageOperation,
-					next === 'openai' || next === 'dashscope' || next === 'minimax' ? selectedAudioOperation : null,
+					next === 'openai' || next === 'dashscope' || next === 'minimax' || next === 'elevenlabs'
+						? selectedAudioOperation
+						: null,
 					undefined,
-					next === 'dashscope' ? selectedDashScopeRealtimeOperation : null,
+					next === 'dashscope' ? selectedRealtimeOperation : null,
 					providerModelName,
 					next === 'openai' ? openaiLlmOperation : 'chat',
 					undefined,
-					selectedModelId,
-				),
+					selectedModelId
+				)
 			);
 			setBodyError(null);
 		},
 		[
 			selectedModelIsImage,
 			selectedAudioOperation,
-			selectedDashScopeRealtimeOperation,
+			selectedRealtimeOperation,
 			imageOperation,
 			filterKind,
 			geminiAction,
@@ -1132,13 +1214,29 @@ export function useSimulatorPageState() {
 			routes,
 			selectedModelId,
 			routeGroup,
-		],
+		]
 	);
 
 	const requestProtocolChange = useCallback(
 		async (next: SimulatorProtocol) => {
 			if (next === protocol) return;
-			if (selectedModelIsAudio && next !== 'openai' && next !== 'dashscope' && next !== 'minimax') {
+			if (selectedModelIsEmbedding) {
+				if (next !== 'openai' && next !== 'gemini') {
+					setInfoHint(t('protocolLockedEmbedding'));
+					return;
+				}
+				setProtocolState(next);
+				setBodyText(embeddingBodyTemplateFor({ protocol: next }));
+				setBodyError(null);
+				return;
+			}
+			if (
+				selectedModelIsAudio &&
+				next !== 'openai' &&
+				next !== 'dashscope' &&
+				next !== 'minimax' &&
+				next !== 'elevenlabs'
+			) {
 				setInfoHint(t('protocolLockedAudio'));
 				return;
 			}
@@ -1162,11 +1260,11 @@ export function useSimulatorPageState() {
 					imageOperation,
 					selectedAudioOperation,
 					undefined,
-					selectedDashScopeRealtimeOperation,
+					selectedRealtimeOperation,
 					selectedDashScopeTtsProviderModelName,
 					openaiLlmOperation,
 					undefined,
-					selectedModelId,
+					selectedModelId
 				)
 			) {
 				const ok = await confirm({ title: t('protocolSwitchConfirm') });
@@ -1181,14 +1279,15 @@ export function useSimulatorPageState() {
 			applyProtocolTemplate,
 			selectedModelIsImage,
 			selectedModelIsAudio,
+			selectedModelIsEmbedding,
 			selectedAudioOperation,
-			selectedDashScopeRealtimeOperation,
+			selectedRealtimeOperation,
 			selectedDashScopeTtsProviderModelName,
 			imageOperation,
 			openaiLlmOperation,
 			selectedModelId,
 			confirm,
-		],
+		]
 	);
 
 	const requestOpenaiLlmOperationChange = useCallback(
@@ -1202,11 +1301,11 @@ export function useSimulatorPageState() {
 					imageOperation,
 					selectedAudioOperation,
 					undefined,
-					selectedDashScopeRealtimeOperation,
+					selectedRealtimeOperation,
 					selectedDashScopeTtsProviderModelName,
 					openaiLlmOperation,
 					undefined,
-					selectedModelId,
+					selectedModelId
 				)
 			) {
 				const ok = await confirm({ title: t('openaiOperationSwitchConfirm') });
@@ -1220,12 +1319,12 @@ export function useSimulatorPageState() {
 					imageOperation,
 					selectedAudioOperation,
 					undefined,
-					selectedDashScopeRealtimeOperation,
+					selectedRealtimeOperation,
 					selectedDashScopeTtsProviderModelName,
 					next,
 					undefined,
-					selectedModelId,
-				),
+					selectedModelId
+				)
 			);
 			setBodyError(null);
 		},
@@ -1237,12 +1336,12 @@ export function useSimulatorPageState() {
 			selectedModelIsAudio,
 			imageOperation,
 			selectedAudioOperation,
-			selectedDashScopeRealtimeOperation,
+			selectedRealtimeOperation,
 			selectedDashScopeTtsProviderModelName,
 			selectedModelId,
 			t,
 			confirm,
-		],
+		]
 	);
 
 	const applyCurrentTemplate = useCallback(() => {
@@ -1255,12 +1354,12 @@ export function useSimulatorPageState() {
 						imageOperation,
 						selectedAudioOperation,
 						undefined,
-						selectedDashScopeRealtimeOperation,
+						selectedRealtimeOperation,
 						selectedDashScopeTtsProviderModelName,
 						openaiLlmOperation,
 						undefined,
-						selectedModelId,
-				  ),
+						selectedModelId
+				  )
 		);
 		setBodyError(null);
 	}, [
@@ -1270,7 +1369,7 @@ export function useSimulatorPageState() {
 		selectedModelIsImage,
 		selectedModelIsAudio,
 		selectedAudioOperation,
-		selectedDashScopeRealtimeOperation,
+		selectedRealtimeOperation,
 		selectedDashScopeTtsProviderModelName,
 		imageOperation,
 		openaiLlmOperation,
@@ -1281,7 +1380,7 @@ export function useSimulatorPageState() {
 		setInterrupted(true);
 		abortRef.current?.abort();
 		if (realtimeRef.current) {
-			stopDashScopeRealtimeClient(realtimeRef.current);
+			stopRealtimeClient(realtimeRef.current);
 			realtimeRef.current = null;
 		}
 	}, []);
@@ -1342,7 +1441,8 @@ export function useSimulatorPageState() {
 		}
 
 		const audioOperation =
-			!isToolKind && (protocol === 'openai' || protocol === 'dashscope' || protocol === 'minimax')
+			!isToolKind &&
+			(protocol === 'openai' || protocol === 'dashscope' || protocol === 'minimax' || protocol === 'elevenlabs')
 				? selectedAudioOperation
 				: null;
 		const useImages =
@@ -1361,10 +1461,9 @@ export function useSimulatorPageState() {
 			}
 		}
 
-		const isDashScopeRealtime =
-			protocol === 'dashscope' && audioOperation != null && !selectedUsesDashScopeHttpAsr;
+		const isDashScopeRealtime = protocol === 'dashscope' && audioOperation != null && !selectedUsesDashScopeHttpAsr;
 		if (isDashScopeRealtime) {
-			const operation = selectedDashScopeRealtimeOperation;
+			const operation = selectedRealtimeOperation;
 			if (!operation || !isDashScopeRealtimeOperation(operation)) {
 				setBodyError(t('readyNeedModel'));
 				return;
@@ -1374,6 +1473,8 @@ export function useSimulatorPageState() {
 				modelForRouting: routing,
 				operation,
 			});
+			// inference 入口按 run-task 的 payload.model 选路由，URL 不再带 ?model=。
+			bodyObj = withDashScopeRunTaskModel(bodyObj, operation, routing);
 			setBodyError(null);
 			setInterrupted(false);
 			setSending(true);
@@ -1393,7 +1494,6 @@ export function useSimulatorPageState() {
 				},
 				bodyText: JSON.stringify(bodyObj, null, 2),
 			});
-			setWireOpen(true);
 			const startedAt = performance.now();
 			const realtimeAudioType = dashScopeRealtimeAudioContentType(JSON.stringify(bodyObj));
 			try {
@@ -1413,8 +1513,7 @@ export function useSimulatorPageState() {
 						});
 					},
 					onMessage: (message) => {
-						const text =
-							typeof message === 'string' ? message : `[binary frame: ${message.byteLength} bytes]`;
+						const text = typeof message === 'string' ? message : `[binary frame: ${message.byteLength} bytes]`;
 						setResponseText((previous) => (previous ? `${previous}\n${text}` : text));
 					},
 					onAudioChunk: (chunk) => {
@@ -1439,7 +1538,95 @@ export function useSimulatorPageState() {
 									latencyMs: String(Math.round(performance.now() - startedAt)),
 									requestUrl: url,
 									contentType: 'application/x-ndjson',
-								},
+								}
+						);
+						if (event.code !== 1000 && event.reason) setBodyError(event.reason);
+					},
+				});
+				realtimeRef.current = socket;
+			} catch (error) {
+				setSending(false);
+				setBodyError(error instanceof Error ? error.message : tCommon('requestFailed'));
+			}
+			return;
+		}
+		if (selectedElevenLabsRealtimeOperation && audioOperation) {
+			const operation = selectedElevenLabsRealtimeOperation;
+			let prepared: ReturnType<typeof prepareElevenLabsRealtimeRequest>;
+			let url: string;
+			try {
+				prepared = prepareElevenLabsRealtimeRequest(operation, bodyObj);
+				url = buildSimulatorElevenLabsRealtimeUrl({
+					baseUrl: base,
+					modelForRouting: routing,
+					operation,
+					voiceId: prepared.voiceId,
+					query: prepared.query,
+				});
+			} catch (error) {
+				setBodyError(error instanceof Error ? error.message : tCommon('requestFailed'));
+				return;
+			}
+			setBodyError(null);
+			setInterrupted(false);
+			setSending(true);
+			setResponseText('');
+			setUsageHint(null);
+			setImagePreviews([]);
+			setAudioPreviewUrl(null);
+			realtimeAudioChunksRef.current = [];
+			setResponseMeta(null);
+			setResponseTab('raw');
+			setSentWireSnapshot(JSON.stringify(liveWirePreview));
+			setWirePreview({
+				method: 'WebSocket',
+				url,
+				headers: {
+					'Sec-WebSocket-Protocol': 'octafuse-api-key.***',
+				},
+				bodyText: JSON.stringify({ first_frame: prepared.initFrame, text: prepared.text }, null, 2),
+			});
+			const startedAt = performance.now();
+			const outputFormat = elevenLabsRealtimeOutputFormat(prepared);
+			try {
+				const socket = openElevenLabsRealtimeClient({
+					url,
+					operation,
+					apiKey: revealedSk,
+					body: bodyObj,
+					audioInput: selectedCanUseMicrophone ? audioInputMode : 'file',
+					audioFile: audioOperation === 'transcriptions' && audioInputMode === 'file' ? audioFile : undefined,
+					onOpen: () => {
+						setResponseMeta({
+							status: 101,
+							latencyMs: String(Math.round(performance.now() - startedAt)),
+							requestUrl: url,
+							contentType: 'application/x-ndjson',
+						});
+					},
+					onMessage: (message) => setResponseText((previous) => (previous ? `${previous}\n${message}` : message)),
+					onAudioChunk: (chunk) => {
+						if (audioOperation === 'speech') realtimeAudioChunksRef.current.push(chunk);
+					},
+					onError: (error) =>
+						setBodyError(error instanceof Error ? error.message : 'Realtime WebSocket transport error'),
+					onClose: (event) => {
+						if (audioOperation === 'speech' && realtimeAudioChunksRef.current.length > 0) {
+							const blob = elevenLabsRealtimeAudioBlob(realtimeAudioChunksRef.current, outputFormat);
+							setAudioPreviewUrl(URL.createObjectURL(blob));
+							setResponseTab('merged');
+							realtimeAudioChunksRef.current = [];
+						}
+						setSending(false);
+						realtimeRef.current = null;
+						setResponseMeta(
+							(previous) =>
+								previous ?? {
+									status: 101,
+									latencyMs: String(Math.round(performance.now() - startedAt)),
+									requestUrl: url,
+									contentType: 'application/x-ndjson',
+								}
 						);
 						if (event.code !== 1000 && event.reason) setBodyError(event.reason);
 					},
@@ -1473,9 +1660,7 @@ export function useSimulatorPageState() {
 				apiKey: revealedSk,
 				audioOperation: audioOperation ?? undefined,
 				audioFile: audioOperation === 'transcriptions' ? audioFile : undefined,
-				dashscopeRequestOperation: selectedUsesDashScopeHttpAsr
-					? selectedDashScopeRealtimeOperation ?? undefined
-					: undefined,
+				dashscopeRequestOperation: selectedUsesDashScopeHttpAsr ? selectedRealtimeOperation ?? undefined : undefined,
 				imageOperation: useImages ? imageOperation : undefined,
 				editImages: useImages && imageOperation === 'edits' ? editFiles : undefined,
 			});
@@ -1501,7 +1686,6 @@ export function useSimulatorPageState() {
 			bodyText: built.formData ? built.multipartSummary ?? '(multipart)' : built.bodyText,
 			isMultipart: Boolean(built.formData),
 		});
-		setWireOpen(true);
 
 		const ac = new AbortController();
 		abortRef.current = ac;
@@ -1563,10 +1747,7 @@ export function useSimulatorPageState() {
 					if (nestedUrl) msg = `${msg}\nupstream: ${nestedUrl}`;
 					setBodyError(msg);
 				} else if (useImages) {
-					const parsedImg = parseImagesGenerationsResponse(
-						JSON.stringify(j),
-						imageRequestMetaFromBody(bodyObj),
-					);
+					const parsedImg = parseImagesGenerationsResponse(JSON.stringify(j), imageRequestMetaFromBody(bodyObj));
 					setImagePreviews(parsedImg.images);
 					setUsageHint(parsedImg.usageHint);
 				} else {
@@ -1574,7 +1755,11 @@ export function useSimulatorPageState() {
 						const audioUrl = miniMaxSpeechObjectUrl(JSON.stringify(j));
 						if (audioUrl) setAudioPreviewUrl(audioUrl);
 					}
-					setUsageHint(tryParseUsageSummary(JSON.stringify(j), protoNorm));
+					setUsageHint(
+						filterKind === 'embedding'
+							? joinEmbeddingUsageHint(JSON.stringify(j), protoNorm)
+							: tryParseUsageSummary(JSON.stringify(j), protoNorm)
+					);
 				}
 				setSending(false);
 				return;
@@ -1639,7 +1824,8 @@ export function useSimulatorPageState() {
 		selectedModelIsImage,
 		selectedModelIsAudio,
 		selectedAudioOperation,
-		selectedDashScopeRealtimeOperation,
+		selectedRealtimeOperation,
+		selectedElevenLabsRealtimeOperation,
 		matchingRoutes,
 		selectedCanUseMicrophone,
 		imageOperation,
@@ -1669,6 +1855,7 @@ export function useSimulatorPageState() {
 	return {
 		loadingCatalog,
 		catalogError,
+		proxyConnection,
 		proxyBaseUrl,
 		setProxyBaseUrl,
 		protocol,
@@ -1682,11 +1869,11 @@ export function useSimulatorPageState() {
 			imageOperation,
 			selectedAudioOperation,
 			isToolKind ? selectedToolId : null,
-			selectedDashScopeRealtimeOperation,
+			selectedRealtimeOperation,
 			selectedDashScopeTtsProviderModelName,
 			openaiLlmOperation,
 			undefined,
-			selectedModelId,
+			selectedModelId
 		),
 		geminiAction,
 		setGeminiAction,
@@ -1704,6 +1891,7 @@ export function useSimulatorPageState() {
 		filterKind,
 		setFilterKind: setFilterKindAndClear,
 		isToolKind,
+		setSimulatorMode,
 		kindCounts,
 		filterModel,
 		setFilterModel,
@@ -1721,11 +1909,13 @@ export function useSimulatorPageState() {
 		selectedModel,
 		selectedModelIsImage,
 		selectedModelIsAudio,
+		selectedModelIsEmbedding,
 		selectedAudioOperation,
 		dashScopeRealtimeOperation,
 		setDashScopeRealtimeOperation: setDashScopeRealtimeOperationForSelection,
 		realtimeOperationOptions,
-		selectedDashScopeRealtimeOperation,
+		selectedRealtimeOperation,
+		selectedElevenLabsRealtimeOperation,
 		modelRoutingString,
 		matchingRoutes,
 		matchingRoutesForDisplay,
@@ -1757,18 +1947,16 @@ export function useSimulatorPageState() {
 		responseMeta,
 		responseText,
 		usageHint:
-			isToolKind || selectedModelIsImage || selectedModelIsAudio
+			isToolKind || selectedModelIsImage || selectedModelIsAudio || selectedModelIsEmbedding
 				? usageHint
 				: tryParseUsageSummary(
 						JSON.stringify({
 							[responseProtocol === 'gemini' ? 'usageMetadata' : 'usage']: mergedAssistantParts.usage,
 						}),
-						responseProtocol,
+						responseProtocol
 				  ) ?? usageHint,
 		wireSent,
 		displayWire,
-		wireOpen,
-		setWireOpen,
 		responsePreview: mergedAssistantParts,
 		interrupted,
 		responseTab,

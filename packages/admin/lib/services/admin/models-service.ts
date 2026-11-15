@@ -1,5 +1,5 @@
 /**
- * 管理后台 `models` + `model_tags`：列表/详情（含路由计数）、创建、部分更新、级联删除、静态目录导入。
+ * 管理后台 `models` + `model_tags`：列表/详情（含路由计数）、创建、部分更新、无路由删除、静态目录导入。
  */
 import type { GatewayRepositories } from '@octafuse/core';
 import { catalogScheduleKeysEqual } from '@octafuse/core/db/pricing-schedule';
@@ -8,17 +8,26 @@ import {
 	coerceModelInputModalitiesInput,
 	coerceModelOutputModalitiesInput,
 	coerceModelReleasedAtInput,
-	isAudioModel,
-	isImageGenerationModel,
 } from '@octafuse/core/db/model-modalities';
+import {
+	resolveModelKind,
+	validateModelKindConsistency,
+	type ModelKind,
+	type ModelKindFields,
+} from '@octafuse/core/db/model-kind';
 import {
 	BILLING_CURRENCY_KEY,
 	tryParseGatewaySupportedBillingCurrencyInput,
 	type GatewaySupportedBillingCurrency,
 } from '@octafuse/core/lib/billing-currency';
 import { getGatewayCurrencySymbol } from '@/lib/format-gateway-currency';
-import { listStaticModelPresets, pickPresetPricingRawForBillingCurrency } from '@/lib/model-preset';
-import { badRequest, notFound } from './errors';
+import {
+	getStaticModelPresetRetired,
+	getStaticModelCatalogCopy,
+	listStaticModelPresets,
+	pickPresetPricingRawForBillingCurrency,
+} from '@/lib/model-preset';
+import { badRequest, conflict, notFound } from './errors';
 import {
 	catalogScheduleFromPricingProfile,
 	coerceModelPricingProfileInput,
@@ -187,7 +196,7 @@ function buildPerCharacterAudioPricingPreview(
 /** 按 `BILLING_CURRENCY` 选用的目录价分支：Audio / Image / LLM 档位摘要。 */
 function buildCatalogPricingPreview(
 	rawPricing: unknown,
-	_kind: 'llm' | 'image' | 'audio',
+	_kind: ModelKind,
 	billing: GatewaySupportedBillingCurrency
 ): CatalogPricingPreview {
 	if (!rawPricing || typeof rawPricing !== 'object' || Array.isArray(rawPricing)) {
@@ -205,10 +214,21 @@ function buildCatalogPricingPreview(
 	);
 }
 
+/** 计费模式与模态互相矛盾时拒绝保存（规则见 `docs/developers/reference/model-kinds.md`）。 */
+function assertModelKindConsistent(fields: ModelKindFields): void {
+	const problem = validateModelKindConsistency(fields);
+	if (problem) throw badRequest(problem);
+}
+
 /** 全部模型列表，`tags` 从 JSON 字符串解析为数组。 */
 export async function listModelsService(repos: GatewayRepositories): Promise<AdminModelRow[]> {
 	const rows = await repos.models.listModelsWithRouteCounts();
-	return rows.map((m) => ({ ...m, tags: parseTagsJson(m.tags as string | null) })) as AdminModelRow[];
+	return rows.map((m) => ({
+		...m,
+		tags: parseTagsJson(m.tags as string | null),
+		retired_at: getStaticModelPresetRetired(m.id),
+		catalog_i18n: getStaticModelCatalogCopy(m.id),
+	})) as AdminModelRow[];
 }
 
 /**
@@ -230,15 +250,14 @@ export async function createModelService(repos: GatewayRepositories, body: Admin
 	const outputModalities =
 		body.output_modalities !== undefined ? coerceModelOutputModalitiesInput(body.output_modalities) : null;
 	const releasedAt = body.released_at !== undefined ? coerceModelReleasedAtInput(body.released_at) : null;
-	const isImage = isImageGenerationModel({
+	const kindFields: ModelKindFields = {
+		input_modalities: inputModalities,
 		output_modalities: outputModalities,
 		pricing_profile: pricingProfile,
-	});
-	const isAudio = isAudioModel({
-		output_modalities: outputModalities,
-		pricing_profile: pricingProfile,
-	});
-	const skipLlmDefaults = isImage || isAudio;
+	};
+	assertModelKindConsistent(kindFields);
+	// 非 LLM（文生图 / ASR / TTS / 向量）无 max output tokens；context_window 保持调用方传入
+	const skipLlmDefaults = resolveModelKind(kindFields) !== 'llm';
 	const maxTokens = skipLlmDefaults
 		? body.max_tokens == null
 			? null
@@ -257,7 +276,7 @@ export async function createModelService(repos: GatewayRepositories, body: Admin
 		contextWindow,
 		maxTokens,
 		pricingProfile,
-		description: body.description,
+		note: body.note,
 		metadata: body.metadata,
 		inputModalities,
 		outputModalities,
@@ -277,7 +296,12 @@ export async function createModelService(repos: GatewayRepositories, body: Admin
 export async function getModelService(repos: GatewayRepositories, id: string): Promise<AdminModelRow> {
 	const model = await repos.models.getModelDetailWithRouteCounts(id);
 	if (!model) throw notFound('Model not found');
-	return { ...model, tags: parseTagsJson(model.tags as string | null) } as AdminModelRow;
+	return {
+		...model,
+		tags: parseTagsJson(model.tags as string | null),
+		retired_at: getStaticModelPresetRetired(model.id),
+		catalog_i18n: getStaticModelCatalogCopy(model.id),
+	} as AdminModelRow;
 }
 
 /**
@@ -307,6 +331,18 @@ export async function updateModelService(repos: GatewayRepositories, id: string,
 			? await repos.modelRouting.getModelById(id)
 			: null;
 	const coerced = applyModelMutationCoercion(rest);
+	if ('input_modalities' in coerced || 'output_modalities' in coerced || 'pricing_profile' in coerced) {
+		const current = await repos.models.getModelDetailWithRouteCounts(id);
+		if (current) {
+			const pick = (key: 'input_modalities' | 'output_modalities' | 'pricing_profile') =>
+				key in coerced ? (coerced[key] as string | null | undefined) : (current[key] as string | null | undefined);
+			assertModelKindConsistent({
+				input_modalities: pick('input_modalities'),
+				output_modalities: pick('output_modalities'),
+				pricing_profile: pick('pricing_profile'),
+			});
+		}
+	}
 	const changes = await repos.models.updateModelByPatch(id, coerced);
 	if (Object.keys(rest).some((k) => k !== 'id' && rest[k] !== undefined) && changes === 0) {
 		throw notFound('Model not found');
@@ -332,10 +368,17 @@ export async function updateModelService(repos: GatewayRepositories, id: string,
 	}
 }
 
-/** 级联删除模型及其路由、标签。 */
+/** Require all routes, including disabled ones, to be removed explicitly before deleting a model. */
 export async function deleteModelService(repos: GatewayRepositories, id: string): Promise<void> {
-	const changes = await repos.models.deleteModelCascade(id);
-	if (!changes) throw notFound('Model not found');
+	const routes = await repos.routes.listModelRoutesWithJoins({ modelId: id });
+	if (routes.length) throw conflict(`Cannot delete model: ${routes.length} route(s) still reference it. Delete those routes first.`);
+	// The condition is checked again in the DELETE statement to cover concurrent route creation.
+	const changes = await repos.models.deleteModelIfUnrouted(id);
+	if (!changes) {
+		if (await repos.models.getModelDetailWithRouteCounts(id))
+			throw conflict('Cannot delete model: routes still reference it. Refresh the routes and try again.');
+		throw notFound('Model not found');
+	}
 }
 
 /**
@@ -358,15 +401,11 @@ export function listStaticModelPresetCatalogForAdmin(
 			}
 			const pricingProfileJson =
 				pricingRaw != null && typeof pricingRaw === 'object' ? JSON.stringify(pricingRaw) : null;
-			const kindFields = {
+			const kind: AdminStaticModelPresetCatalogItem['kind'] = resolveModelKind({
+				input_modalities: p.modalities?.input ?? null,
 				output_modalities: p.modalities?.output ?? null,
 				pricing_profile: pricingProfileJson,
-			};
-			const kind: AdminStaticModelPresetCatalogItem['kind'] = isImageGenerationModel(kindFields)
-				? 'image'
-				: isAudioModel(kindFields)
-					? 'audio'
-					: 'llm';
+			});
 			const pricing = buildCatalogPricingPreview(pricingRaw, kind, billing);
 			return {
 				id,
@@ -377,8 +416,11 @@ export function listStaticModelPresetCatalogForAdmin(
 				max_tokens: p.max_tokens ?? null,
 				description: p.description ?? null,
 				i18n: p.i18n ?? null,
+				released: p.released ?? null,
+				retired: p.retired ?? null,
 				tier_count: tierCount,
 				pricing_label: pricing.label,
+				pricing_available: pricingRaw != null && typeof pricingRaw === 'object',
 				pricing_preview: pricing.detail,
 			};
 		})
@@ -402,7 +444,8 @@ export async function listStaticModelPresetCatalogForAdminService(
 }
 
 /**
- * 从 `lib/model-presets/*.json`（经 `listStaticModelPresets` 合并）按 **指定 id** 导入模型：按当前 `BILLING_CURRENCY`（仅 USD/CNY 合法；否则按 USD 分支取价）写入完整 `pricing_profile`（含可选 `schedule`）；
+ * 从 `lib/model-presets/*.json`（经 `listStaticModelPresets` 合并）按 **指定 id** 导入模型：按当前 `BILLING_CURRENCY`（仅 USD/CNY 合法；否则按 USD 分支取价）写入完整 `pricing_profile`（含可选 `schedule`）。
+ * 介绍留在静态目录，不写入 `note`。
  * **已存在同 id 的不导入、不覆盖**（记入 `skipped_existing`）。未知 id 或校验失败记入 `failed`。
  * 导入不写入 `model_tags`（标签由运营在导入后自行维护）。
  */
@@ -445,10 +488,12 @@ export async function importModelsFromStaticPresetsService(
 				throw badRequest(`Static preset "${id}": missing or invalid pricing for ${billingUsed}`);
 			}
 
-			const presetIsImage = isImageGenerationModel({
-				output_modalities: preset.modalities?.output ?? null,
-				pricing_profile: pricingProfile,
-			});
+			const presetIsImage =
+				resolveModelKind({
+					input_modalities: preset.modalities?.input ?? null,
+					output_modalities: preset.modalities?.output ?? null,
+					pricing_profile: pricingProfile,
+				}) === 'image';
 			const body: AdminModelMutationInput = {
 				id,
 				display_name: preset.display_name ?? null,
@@ -462,7 +507,6 @@ export async function importModelsFromStaticPresetsService(
 				input_modalities: preset.modalities?.input ?? null,
 				output_modalities: preset.modalities?.output ?? null,
 				released_at: preset.released ?? null,
-				description: preset.description ?? preset.i18n?.en ?? null,
 			};
 
 			await createModelService(repos, body);

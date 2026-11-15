@@ -1,14 +1,64 @@
 [
 	{
+		"id": "hy4",
+		"display_name": "Hy4",
+		"description": "Tencent's flagship Hy4 general-availability model, a broad upgrade over Hy4 preview with stronger agentic capabilities and better results on long-horizon, real-world productivity tasks. Hy4 adds visual understanding for the first time and offers a 1M context window for agentic, coding, and productivity workloads.",
+		"i18n": {
+			"en": "Tencent's flagship Hy4 general-availability model, a broad upgrade over Hy4 preview with stronger agentic capabilities and better results on long-horizon, real-world productivity tasks. Hy4 adds visual understanding for the first time and offers a 1M context window for agentic, coding, and productivity workloads.",
+			"zh": "腾讯混元 Hy4 正式版，相比 Hy4 preview 全面大幅提升，尤其强化 Agent 能力与长程、真实生产力任务表现，并首次引入图片理解。上下文 1M，面向 Agent、Coding 与生产力场景。",
+			"ja": "Tencent の Hy4 正式版で、Hy4 preview から全体に大きく強化されています。特にエージェントの力と、長く続く実務タスクでの成果が上がり、画像理解も初めて加わりました。コンテキストは 1M で、エージェント、コーディング、実務向けです。",
+			"ko": "Tencent의 Hy4 정식 버전으로, Hy4 preview보다 전반적으로 크게 좋아졌습니다. 특히 에이전트 능력과 길게 이어지는 실무 작업 성과가 올랐고, 이미지 이해가 처음 추가됐습니다. 컨텍스트는 1M이며 에이전트, 코딩, 실무에 맞춰져 있습니다."
+		},
+		"vendor": "tencent",
+		"context_window": 1000000,
+		"max_tokens": 64000,
+		"pricing": {
+			"usd": {
+				"tiers": [
+					{
+						"upto": null,
+						"input_price": 0.834,
+						"output_price": 2.501,
+						"cache_read_price": 0.042,
+						"cache_write_price": null
+					}
+				]
+			},
+			"cny": {
+				"tiers": [
+					{
+						"upto": null,
+						"input_price": 6,
+						"output_price": 18,
+						"cache_read_price": 0.3,
+						"cache_write_price": null
+					}
+				]
+			}
+		},
+		"modalities": {
+			"input": [
+				"text",
+				"image"
+			],
+			"output": [
+				"text"
+			]
+		},
+		"released": "2026-11-04"
+	},
+	{
 		"id": "hy4-preview",
 		"display_name": "Hy4 preview",
 		"description": "Tencent's next-generation productivity model with significantly enhanced Agent and complex task execution capabilities. Hy4 preview features 770B total parameters with 49B active parameters and is optimized for agentic, coding, and productivity scenarios, with stronger capabilities in understanding, planning, tool use, and sustained execution for complex tasks.",
 		"i18n": {
 			"en": "Tencent's next-generation productivity model with significantly enhanced Agent and complex task execution capabilities. Hy4 preview features 770B total parameters with 49B active parameters and is optimized for agentic, coding, and productivity scenarios, with stronger capabilities in understanding, planning, tool use, and sustained execution for complex tasks.",
-			"zh": "腾讯新一代生产力模型，Agent 与复杂任务执行能力全面升级。Hy4 preview 总参数 770B、激活参数 49B，面向 Agent、Coding 与生产力场景优化，强化复杂任务中的理解、规划、工具调用与持续执行能力。"
+			"zh": "腾讯新一代生产力模型，Agent 与复杂任务执行能力全面升级。Hy4 preview 总参数 770B、激活参数 49B，面向 Agent、Coding 与生产力场景优化，强化复杂任务中的理解、规划、工具调用与持续执行能力。",
+			"ja": "Tencent の次世代の実務モデルで、エージェントと難しいタスクの実行が大きく上がっています。Hy4 preview は総パラメータ 770B、アクティブパラメータ 49B です。エージェント、コーディング、実務向けに、難しい仕事での理解、計画、ツール呼び出し、途中で止まらない実行を強めています。",
+			"ko": "Tencent의 차세대 실무 모델로, 에이전트와 어려운 작업 실행이 크게 올라갔습니다. Hy4 preview는 총 파라미터 770B, 활성 파라미터 49B입니다. 에이전트, 코딩, 실무에 맞춰, 어려운 일에서의 이해, 계획, 도구 호출, 중간에 끊기지 않는 실행을 강화했습니다."
 		},
 		"vendor": "tencent",
-		"context_window": 1024000,
+		"context_window": 1000000,
 		"max_tokens": 64000,
 		"pricing": {
 			"usd": {
@@ -50,7 +100,9 @@
 		"description": "A Tencent mixture-of-experts model for configurable reasoning and production agents. Configurable reasoning effort lets production systems trade latency for depth across agentic workloads.",
 		"i18n": {
 			"en": "A Tencent mixture-of-experts model for configurable reasoning and production agents. Configurable reasoning effort lets production systems trade latency for depth across agentic workloads.",
-			"zh": "面向可调节推理与生产级 Agent 的腾讯混合专家模型。可配置的推理强度让生产系统在 Agent 任务中灵活权衡延迟与推理深度。"
+			"zh": "面向可调节推理与生产级 Agent 的腾讯混合专家模型。可配置的推理强度让生产系统在 Agent 任务中灵活权衡延迟与推理深度。",
+			"ja": "推論の強さを調整でき、本番のエージェント向けの Tencent 混合エキスパートです。推論の強さを設定できるので、エージェント作業でレイテンシと深さのバランスを取れます。",
+			"ko": "추론 강도를 조절할 수 있고, 프로덕션 에이전트용 Tencent 혼합 전문가입니다. 추론 강도를 설정할 수 있어, 에이전트 작업에서 지연과 깊이의 균형을 맞출 수 있습니다."
 		},
 		"vendor": "tencent",
 		"context_window": 256000,
@@ -95,7 +147,9 @@
 		"description": "A high-efficiency Tencent preview model for agent workflows and production evaluation. The preview offers configurable reasoning levels for efficient evaluation and deployment of agent workflows.",
 		"i18n": {
 			"en": "A high-efficiency Tencent preview model for agent workflows and production evaluation. The preview offers configurable reasoning levels for efficient evaluation and deployment of agent workflows.",
-			"zh": "面向 Agent 工作流与生产评估的高效率腾讯预览模型。预览版提供可配置推理等级，便于高效评估和部署 Agent 工作流。"
+			"zh": "面向 Agent 工作流与生产评估的高效率腾讯预览模型。预览版提供可配置推理等级，便于高效评估和部署 Agent 工作流。",
+			"ja": "エージェントの流れと本番前の評価向けの、効率のよい Tencent プレビューです。推論レベルを設定でき、エージェントの評価と展開を効率よく進められます。",
+			"ko": "에이전트 흐름과 프로덕션 전 평가용으로 효율 좋은 Tencent 프리뷰입니다. 추론 단계를 설정할 수 있어, 에이전트 평가와 배포를 효율적으로 진행할 수 있습니다."
 		},
 		"vendor": "tencent",
 		"context_window": 256000,
@@ -146,6 +200,7 @@
 				"text"
 			]
 		},
-		"released": "2026-04-23"
+		"released": "2026-04-23",
+		"retired": "2026-08-31"
 	}
 ]

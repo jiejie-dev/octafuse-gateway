@@ -2,13 +2,16 @@ import { applyVertexOpenAiModelPrefix, applyRouteExtraHeaders, resolveProviderUp
 import type { RouteResult } from '../model-router';
 import type { UsageFromStream } from '../proxy';
 import { buildRouteRequestBody } from '../route-default-params';
+import { sanitizeRewrappedHeaders } from './response-headers';
 import { extractUpstreamRequestId, normalizeUpstreamId } from './upstream-request-id';
 import type { RequestTimingAttempt, RequestTimingCollector } from '../request-timing';
 import { peekResponseFirstEvent, type FirstEventTimeoutOptions } from '../stream-first-event-timeout';
+import { fetchUntilHeaders, type UpstreamHeadersTimeoutOptions } from './upstream-fetch-timeout';
 import {
 	applyStreamIdleTimeout,
 	createStreamIdleClock,
 	readWithIdleTimeout,
+	streamIdleTimeoutErrorFrame,
 	type StreamIdleClockOptions,
 } from './stream-idle-timeout';
 
@@ -42,7 +45,9 @@ const EMPTY_USAGE_LOCAL: UsageFromStream = {
 /** Client disconnected后继续从上游读取以争取拿到末尾 usage 的最大时长。 */
 const POST_DISCONNECT_DRAIN_MS = 90_000;
 
-export type OpenAiDispatchOptions = FirstEventTimeoutOptions & StreamIdleClockOptions;
+export type OpenAiDispatchOptions = FirstEventTimeoutOptions &
+  StreamIdleClockOptions &
+  UpstreamHeadersTimeoutOptions;
 
 /** Provider usage object (OpenAI / Claude via OpenAI-compatible API). */
 type ProviderUsage = {
@@ -279,6 +284,15 @@ async function pumpWithUsageTracking(
         applyStreamIdleTimeout(usage);
         console.log('[Gateway Proxy] stream idle timeout, resolving with partial usage');
         await reader.cancel();
+        // 未收完的半行留在 lineBuffer 里不会转发；写协议原生终止错误帧，避免下游把干净 EOF 当正常结束。
+        if (!clientDisconnected) {
+          try {
+            await writer.write(encoder.encode(streamIdleTimeoutErrorFrame('openai-chat')));
+          } catch {
+            clientDisconnected = true;
+            usage.cancelled = true;
+          }
+        }
         break;
       }
       const { done, value } = chunk;
@@ -422,7 +436,7 @@ async function nonStreamResponseWithUsage(
       response: new Response(text, {
         status: response.status,
         statusText: response.statusText,
-        headers: response.headers,
+        headers: sanitizeRewrappedHeaders(response.headers),
       }),
       usagePromise: Promise.resolve(usage),
     };
@@ -460,17 +474,22 @@ export async function dispatchOpenAiRoute(
     model: applyVertexOpenAiModelPrefix(url, route.providerModelName),
   };
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: applyRouteExtraHeaders(
-      {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${secret}`,
-      },
-      route.customParams
-    ),
-    body: JSON.stringify(requestBody),
-  });
+  const isStreamRequest = (requestBody as { stream?: unknown }).stream === true;
+  const response = await fetchUntilHeaders(
+    url,
+    {
+      method: 'POST',
+      headers: applyRouteExtraHeaders(
+        {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${secret}`,
+        },
+        route.customParams
+      ),
+      body: JSON.stringify(requestBody),
+    },
+    isStreamRequest ? options?.headersTimeoutMs : undefined
+  );
   timing?.markAttemptHeaders(attempt, response.status);
   const upstreamRequestId = extractUpstreamRequestId(response.headers);
 

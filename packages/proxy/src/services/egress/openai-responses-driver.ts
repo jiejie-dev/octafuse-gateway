@@ -2,16 +2,20 @@ import { applyRouteExtraHeaders, applyVertexOpenAiModelPrefix, resolveProviderUp
 import type { RouteResult } from '../model-router';
 import type { UsageFromStream } from '../proxy';
 import { buildRouteRequestBody } from '../route-default-params';
+import { sanitizeRewrappedHeaders } from './response-headers';
 import { extractUpstreamRequestId, normalizeUpstreamId } from './upstream-request-id';
 import type { RequestTimingAttempt, RequestTimingCollector } from '../request-timing';
 import {
 	peekResponseFirstEvent,
 	type FirstEventTimeoutOptions,
 } from '../stream-first-event-timeout';
+import { fetchUntilHeaders, type UpstreamHeadersTimeoutOptions } from './upstream-fetch-timeout';
 import {
 	applyStreamIdleTimeout,
 	createStreamIdleClock,
 	readWithIdleTimeout,
+	STREAM_IDLE_TIMEOUT_CODE,
+	STREAM_IDLE_TIMEOUT_MESSAGE,
 	type StreamIdleClockOptions,
 } from './stream-idle-timeout';
 
@@ -221,17 +225,20 @@ export function processResponsesDataLine(
 }
 
 /** 上游静默 EOF 时的兜底 error 事件；必须带 `sequence_number`（严格 serde 客户端必填）。 */
-export function syntheticMissingTerminalEvent(nextSeq: { value: number }): string {
+export function syntheticMissingTerminalEvent(
+	nextSeq: { value: number },
+	error: { message: string; code: string } = {
+		message: 'Upstream stream ended without a terminal Responses event',
+		code: 'responses.incomplete_stream',
+	},
+): string {
 	return (
 		'event: error\n' +
 		`data: ${JSON.stringify({
 			type: 'error',
 			// 合成事件同样必须带序号；缺失会让严格客户端（serde）在兜底错误上报序列化失败。
 			sequence_number: nextSeq.value++,
-			error: {
-				message: 'Upstream stream ended without a terminal Responses event',
-				code: 'responses.incomplete_stream',
-			},
+			error: { message: error.message, code: error.code },
 		})}\n\n`
 	);
 }
@@ -284,6 +291,17 @@ async function pumpResponsesWithUsageTracking(
 				applyStreamIdleTimeout(usage);
 				console.log('[Gateway Responses] stream idle timeout, resolving with partial usage');
 				await reader.cancel();
+				// 写 stream_idle_timeout 错误事件并视为已终止（未收完的半行不会转发）；break 后不会再进 EOF 分支补发。
+				if (!sawTerminal) {
+					await writeChunk(
+						'\n' +
+							syntheticMissingTerminalEvent(nextSeq, {
+								message: STREAM_IDLE_TIMEOUT_MESSAGE,
+								code: STREAM_IDLE_TIMEOUT_CODE,
+							}),
+					);
+					sawTerminal = true;
+				}
 				break;
 			}
 			const { done, value } = chunk;
@@ -419,7 +437,7 @@ async function nonStreamResponseWithUsage(
 			response: new Response(text, {
 				status: response.status,
 				statusText: response.statusText,
-				headers: response.headers,
+				headers: sanitizeRewrappedHeaders(response.headers),
 			}),
 			usagePromise: Promise.resolve(extractUsageFromResponsesObject(parsed)),
 		};
@@ -442,7 +460,7 @@ export async function dispatchOpenAiResponsesRoute(
 	requestSignal?: AbortSignal,
 	timing?: RequestTimingCollector | null,
 	attempt?: RequestTimingAttempt,
-	options?: FirstEventTimeoutOptions & StreamIdleClockOptions,
+	options?: FirstEventTimeoutOptions & StreamIdleClockOptions & UpstreamHeadersTimeoutOptions,
 ): Promise<{ response: Response; usagePromise: Promise<UsageFromStream>; upstreamRequestId: string | null }> {
 	const url = resolveUpstreamEndpoint('openai', 'responses', route.providerEndpoints, {
 		providerId: route.providerId,
@@ -453,17 +471,22 @@ export async function dispatchOpenAiResponsesRoute(
 		model: applyVertexOpenAiModelPrefix(url, route.providerModelName),
 	};
 
-	const response = await fetch(url, {
-		method: 'POST',
-		headers: applyRouteExtraHeaders(
-			{
-				'Content-Type': 'application/json',
-				Authorization: `Bearer ${secret}`,
-			},
-			route.customParams,
-		),
-		body: JSON.stringify(requestBody),
-	});
+	const isStreamRequest = (requestBody as { stream?: unknown }).stream === true;
+	const response = await fetchUntilHeaders(
+		url,
+		{
+			method: 'POST',
+			headers: applyRouteExtraHeaders(
+				{
+					'Content-Type': 'application/json',
+					Authorization: `Bearer ${secret}`,
+				},
+				route.customParams,
+			),
+			body: JSON.stringify(requestBody),
+		},
+		isStreamRequest ? options?.headersTimeoutMs : undefined,
+	);
 	timing?.markAttemptHeaders(attempt, response.status);
 	const upstreamRequestId = extractUpstreamRequestId(response.headers);
 

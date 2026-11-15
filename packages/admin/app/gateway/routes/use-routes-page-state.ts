@@ -4,16 +4,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { useTranslations, useLocale } from 'next-intl';
 import { useFeedback } from '@/components/feedback';
-import {
-	isAudioModel,
-	isImageGenerationModel,
-} from '@octafuse/core/db/model-modalities';
+import { resolveModelKind } from '@octafuse/core/db/model-kind';
 import { isRouteStrategyName } from '@octafuse/core/db/model-route-policy';
 import { parseRoutePoolTierStrategies } from '@octafuse/core/db/route-pool-tier-strategies';
 import { DEFAULT_STICKY_IDLE_TTL_SECONDS } from '@octafuse/core/db/route-pool-sticky-types';
 import { useBusinessTimezone } from '@/components/BusinessTimezoneProvider';
-import { getCatalogAudioPricingDisplay, isAudioRouteModel } from '@/lib/audio-transcriptions';
-import { isImageRouteModel } from '@/lib/image-generations';
+import { getCatalogAudioPricingDisplay } from '@/lib/audio-transcriptions';
 import { getCatalogImagePricingDisplay, getCatalogPricingTierRows } from '@/lib/pricing-ui';
 import { normalizeModelVendorInput } from '@/lib/model-vendor';
 import { normalizeRouteGroup } from '@/lib/route-group-ui';
@@ -66,6 +62,7 @@ import {
 	EMPTY_ROUTE_FORM,
 	type ProviderStickyDialogState,
 	type ProviderStickyFormState,
+	type RouteEditorTab,
 	type RouteFormData,
 	type RouteListRow,
 	type RoutePolicyDialogState,
@@ -85,6 +82,7 @@ export function useRoutesPageState() {
 	const [globalRouteStrategy, setGlobalRouteStrategy] = useState<string | null>(null);
 	const [isLoading, setIsLoading] = useState(true);
 	const [showModal, setShowModal] = useState(false);
+	const [routeInitialTab, setRouteInitialTab] = useState<RouteEditorTab>('mapping');
 	const [editingRoute, setEditingRoute] = useState<RouteListRow | null>(null);
 	const [duplicateSourceRouteId, setDuplicateSourceRouteId] = useState<string | null>(null);
 	const [formData, setFormData] = useState<RouteFormData>(EMPTY_ROUTE_FORM);
@@ -260,15 +258,11 @@ export function useRoutesPageState() {
 	}, [routes]);
 
 	const kindCounts = useMemo(() => {
-		let llm = 0;
-		let image = 0;
-		let audio = 0;
+		const counts = { all: models.length, llm: 0, image: 0, asr: 0, tts: 0, embedding: 0 };
 		for (const m of models) {
-			if (isImageGenerationModel(m)) image += 1;
-			else if (isAudioModel(m)) audio += 1;
-			else llm += 1;
+			counts[resolveModelKind(m)] += 1;
 		}
-		return { all: models.length, llm, image, audio };
+		return counts;
 	}, [models]);
 
 	const routesByModel = useMemo(
@@ -367,15 +361,12 @@ export function useRoutesPageState() {
 		[models, formData.model_id]
 	);
 
-	const selectedModelIsImage = useMemo(
-		() => (selectedModel ? isImageRouteModel(selectedModel) : false),
+	const selectedModelKind = useMemo(
+		() => (selectedModel ? resolveModelKind(selectedModel) : 'llm'),
 		[selectedModel]
 	);
-
-	const selectedModelIsAudio = useMemo(
-		() => (selectedModel ? isAudioRouteModel(selectedModel) : false),
-		[selectedModel]
-	);
+	const selectedModelIsImage = selectedModelKind === 'image';
+	const selectedModelIsAudio = selectedModelKind === 'asr' || selectedModelKind === 'tts';
 
 	const catalogStandardTierRows = useMemo(() => {
 		if (!selectedModel || selectedModelIsImage || selectedModelIsAudio) return [];
@@ -474,6 +465,7 @@ export function useRoutesPageState() {
 
 	const handleCreate = useCallback(
 		(presetModelId?: string, preset?: { protocol?: string; operation?: string; group?: string }) => {
+			setRouteInitialTab('mapping');
 			setEditingRoute(null);
 			setDuplicateSourceRouteId(null);
 			const initial = createInitialRouteForm(models, presetModelId);
@@ -498,7 +490,8 @@ export function useRoutesPageState() {
 	);
 
 	const handleEdit = useCallback(
-		(route: RouteListRow) => {
+		(route: RouteListRow, initialTab: RouteEditorTab = 'mapping') => {
+			setRouteInitialTab(initialTab);
 			setEditingRoute(route);
 			setDuplicateSourceRouteId(null);
 			setFormData(buildFormDataFromRoute(route, models));
@@ -510,6 +503,7 @@ export function useRoutesPageState() {
 
 	const handleDuplicate = useCallback(
 		(route: RouteListRow) => {
+			setRouteInitialTab('mapping');
 			setEditingRoute(null);
 			setDuplicateSourceRouteId(route.id);
 			setFormData(buildFormDataFromRoute(route, models));
@@ -753,7 +747,8 @@ export function useRoutesPageState() {
 			poolId: string | null,
 			enabled: boolean,
 			idleTtlSeconds: number,
-			targets: Array<{ id: string; providerName: string; priority: number; weight: number }> = []
+			targets: Array<{ id: string; providerName: string; priority: number; weight: number }> = [],
+			initialTargetId?: string
 		) => {
 			setStickyForm({
 				enabled,
@@ -775,6 +770,7 @@ export function useRoutesPageState() {
 					? idleTtlSeconds
 					: DEFAULT_STICKY_IDLE_TTL_SECONDS,
 				targets,
+				initialTargetId,
 			});
 		},
 		[]
@@ -859,6 +855,7 @@ export function useRoutesPageState() {
 		routeCards,
 		routeCardVendorGroups,
 		showModal,
+		routeInitialTab,
 		setShowModal,
 		editingRoute,
 		duplicateSourceRouteId,

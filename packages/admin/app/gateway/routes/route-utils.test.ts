@@ -11,6 +11,7 @@ import {
 	applyDashScopeTtsRoutePreset,
 	alignRouteScheduleWindowsToCatalog,
 	composeCustomParamsJson,
+	isRouteConfigurationAvailable,
 	buildFormDataFromRoute,
 	buildRouteSavePayload,
 	buildRoutePriceOverride,
@@ -35,6 +36,7 @@ import {
 	scheduleWindowShapeKey,
 	hasBasePricingInversion,
 	parseCustomParamsForm,
+	summarizeRouteCustomParams,
 	requestOperationsForModel,
 	resolveAdapterOptionKey,
 	requestLogProtocolPath,
@@ -58,7 +60,7 @@ function model(overrides: Partial<GatewayModel> = {}): GatewayModel {
 		context_window: 128_000,
 		max_tokens: 4096,
 		tags: '[]',
-		description: null,
+		note: null,
 		metadata: null,
 		created_at: '',
 		...overrides,
@@ -70,7 +72,7 @@ function provider(endpoints: object): GatewayProvider {
 		id: 'provider-1',
 		name: 'Provider 1',
 		endpoints: JSON.stringify(endpoints),
-		description: null,
+		note: null,
 		created_at: '',
 	};
 }
@@ -81,10 +83,10 @@ describe('request surface path', () => {
 		assert.equal(requestSurfacePath('openai', 'audio.speech', 'audio-model'), '/v1/audio/speech');
 	});
 
-	it('shows the shared DashScope realtime WebSocket entry with routing parameters', () => {
+	it('shows the official-style DashScope realtime WebSocket entries', () => {
 		assert.equal(
 			requestSurfacePath('dashscope', 'audio.transcriptions.realtime.inference', 'my fun/asr'),
-			'/v1/dashscope/realtime?model=my%20fun%2Fasr&operation=audio.transcriptions.realtime.inference',
+			'/dashscope/api-ws/v1/inference',
 		);
 	});
 
@@ -95,31 +97,31 @@ describe('request surface path', () => {
 		);
 		assert.equal(
 			requestSurfacePath('dashscope', 'audio.transcriptions.realtime.inference'),
-			`/v1/dashscope/realtime?model=${SURFACE_PATH_MODEL_PLACEHOLDER}&operation=audio.transcriptions.realtime.inference`,
+			'/dashscope/api-ws/v1/inference',
 		);
 	});
 
 	it('maps DashScope HTTP audio operations to native passthrough endpoints', () => {
 		assert.equal(
 			requestSurfacePath('dashscope', 'audio.speech', 'cosyvoice-v2'),
-			'/v1/dashscope/services/audio/tts/SpeechSynthesizer',
+			'/dashscope/api/v1/services/audio/tts/SpeechSynthesizer',
 		);
 		assert.equal(
 			requestSurfacePath('dashscope', 'audio.speech.multimodal'),
-			'/v1/dashscope/services/aigc/multimodal-generation/generation',
+			'/dashscope/api/v1/services/aigc/multimodal-generation/generation',
 		);
 		assert.equal(requestSurfacePath('dashscope', 'audio.transcriptions'), '/v1/audio/transcriptions');
 		assert.equal(
 			requestSurfacePath('dashscope', 'audio.transcriptions.async'),
-			'/v1/dashscope/services/audio/asr/transcription',
+			'/dashscope/api/v1/services/audio/asr/transcription',
 		);
 		assert.equal(
 			requestSurfacePath('dashscope', 'audio.transcriptions.multimodal'),
-			'/v1/dashscope/services/aigc/multimodal-generation/generation',
+			'/dashscope/api/v1/services/aigc/multimodal-generation/generation',
 		);
 		assert.equal(
 			requestSurfacePath('dashscope', 'images.generations.multimodal'),
-			'/v1/dashscope/services/aigc/multimodal-generation/generation',
+			'/dashscope/api/v1/services/aigc/multimodal-generation/generation',
 		);
 	});
 
@@ -129,7 +131,7 @@ describe('request surface path', () => {
 		assert.equal(requestLogProtocolPath('openai', 'chat'), '/v1/chat/completions');
 		assert.equal(
 			requestLogProtocolPath('dashscope', 'audio.speech'),
-			'/v1/dashscope/services/audio/tts/SpeechSynthesizer',
+			'/dashscope/api/v1/services/audio/tts/SpeechSynthesizer',
 		);
 	});
 });
@@ -197,7 +199,7 @@ describe('route form capability filters', () => {
 		assert.equal(passthrough.adapter, 'passthrough');
 		const filetrans = applyDashScopeAsrRoutePreset(EMPTY_ROUTE_FORM, 'filetrans');
 		assert.equal(filetrans.upstream_operation, 'audio.transcriptions.async');
-		assert.equal(filetrans.adapter, 'dashscope-asr-file-async');
+		assert.equal(filetrans.adapter, 'dashscope-asr-qwen-audio-file-async');
 	});
 
 	it('wires qwen-audio-3.0-asr-flash on Token Plan to convert and passthrough, not filetrans', () => {
@@ -288,6 +290,36 @@ describe('route form capability filters', () => {
 				'llm',
 			),
 			'passthrough:gemini:models.generate',
+		);
+		assert.equal(
+			resolveAdapterOptionKey(
+				{
+					...EMPTY_ROUTE_FORM,
+					adapter: 'passthrough',
+					request_protocol: 'dashscope',
+					request_operation: 'audio.speech',
+					upstream_protocol: 'dashscope',
+					upstream_operation: 'audio.speech',
+				},
+				'tts',
+				'qwen-audio-3.1-tts-flash',
+			),
+			'passthrough:dashscope:audio.speech:qwen-audio',
+		);
+		assert.equal(
+			resolveAdapterOptionKey(
+				{
+					...EMPTY_ROUTE_FORM,
+					adapter: 'passthrough',
+					request_protocol: 'dashscope',
+					request_operation: 'audio.speech',
+					upstream_protocol: 'dashscope',
+					upstream_operation: 'audio.speech',
+				},
+				'tts',
+				'cosyvoice-v3-flash',
+			),
+			'passthrough:dashscope:audio.speech:cosyvoice',
 		);
 		const geminiOptions = listAdapterOptionsForModel(
 			imageModel,
@@ -561,7 +593,12 @@ describe('route form capability filters', () => {
 				upstream_protocol: 'dashscope',
 				upstream_operation: 'audio.transcriptions.async',
 			}),
-			['dashscope-asr-file-async'],
+			[
+				'dashscope-asr-qwen-file-async',
+				'dashscope-asr-qwen-audio-file-async',
+				'dashscope-asr-fun-async',
+				'dashscope-asr-paraformer-async',
+			],
 		);
 		assert.deepEqual(
 			compatibleAdaptersForRoute({
@@ -595,7 +632,7 @@ describe('route form capability filters', () => {
 			' · openai/audio.transcriptions → dashscope/audio.transcriptions.multimodal',
 		);
 
-		const asyncAsr = getAdapterByOptionKey('dashscope-asr-file-async');
+		const asyncAsr = getAdapterByOptionKey('dashscope-asr-qwen-audio-file-async');
 		assert.ok(asyncAsr);
 		assert.equal(
 			adapterOptionMappingSuffix(asyncAsr),
@@ -648,7 +685,7 @@ describe('route form capability filters', () => {
 		assert.equal(listed.modelUnrecognized, false);
 		assert.deepEqual(visibleAdapterKeys(listed), [
 			'dashscope-asr-qwen-file',
-			'passthrough:dashscope:audio.transcriptions.multimodal',
+			'passthrough:dashscope:audio.transcriptions.multimodal:qwen3',
 		]);
 	});
 
@@ -676,9 +713,9 @@ describe('route form capability filters', () => {
 			false,
 		);
 		assert.deepEqual(visibleAdapterKeys(listed), [
-			'dashscope-tts-speech',
-			'passthrough:dashscope:audio.speech',
-			'passthrough:dashscope:audio.speech.stream',
+			'dashscope-tts-qwen-audio',
+			'passthrough:dashscope:audio.speech.stream:qwen-audio',
+			'passthrough:dashscope:audio.speech:qwen-audio',
 		]);
 	});
 
@@ -759,13 +796,23 @@ describe('route form capability filters', () => {
 		const listed = listAdapterOptionsForModel(asr, dashscope, 'brand-new-asr');
 		assert.equal(listed.modelUnrecognized, true);
 		assert.deepEqual(visibleAdapterKeys(listed), [
-			'dashscope-asr-file-async',
+			'dashscope-asr-fun-async',
 			'dashscope-asr-fun-file',
+			'dashscope-asr-paraformer-async',
 			'dashscope-asr-qwen-audio-file',
+			'dashscope-asr-qwen-audio-file-async',
 			'dashscope-asr-qwen-file',
-			'passthrough:dashscope:audio.transcriptions.async',
-			'passthrough:dashscope:audio.transcriptions.multimodal',
-			'passthrough:dashscope:audio.transcriptions.realtime.inference',
+			'dashscope-asr-qwen-file-async',
+			'passthrough:dashscope:audio.transcriptions.async:fun',
+			'passthrough:dashscope:audio.transcriptions.async:paraformer',
+			'passthrough:dashscope:audio.transcriptions.async:qwen-audio',
+			'passthrough:dashscope:audio.transcriptions.async:qwen3',
+			'passthrough:dashscope:audio.transcriptions.multimodal:fun',
+			'passthrough:dashscope:audio.transcriptions.multimodal:qwen-audio',
+			'passthrough:dashscope:audio.transcriptions.multimodal:qwen3',
+			'passthrough:dashscope:audio.transcriptions.realtime.inference:fun',
+			'passthrough:dashscope:audio.transcriptions.realtime.inference:paraformer',
+			'passthrough:dashscope:audio.transcriptions.realtime.inference:qwen-audio',
 			'passthrough:dashscope:audio.transcriptions.realtime.session',
 		]);
 
@@ -1841,10 +1888,53 @@ describe('buildOpenAiAdapterCallSample', () => {
 		assert.equal(sample?.includes('your-model'), false);
 	});
 	it('submits a public URL as multipart for asynchronous transcription', () => {
-		const sample = buildOpenAiAdapterCallSample(getAdapterByOptionKey('dashscope-asr-file-async')!, 'asr:free');
+		const sample = buildOpenAiAdapterCallSample(getAdapterByOptionKey('dashscope-asr-qwen-audio-file-async')!, 'asr:free');
 		assert.match(sample ?? '', /httpx\.post\(/);
 		assert.match(sample ?? '', /"model": \(None, "asr:free"\)/);
 		assert.match(sample ?? '', /"file_url": \(None, "https:\/\/example\.com\/audio\.mp3"\)/);
 		assert.equal(sample?.includes('file=open'), false);
+	});
+});
+
+
+describe('route custom params indicators', () => {
+	it('recognizes headers and body in both envelope and legacy formats', () => {
+		for (const raw of [
+			'{"headers":{"X-Example":"demo"},"body":{"temperature":0}}',
+			'{"headers":{"X-Example":"demo"},"temperature":0}',
+		]) {
+			assert.deepEqual(summarizeRouteCustomParams(raw), {
+				headers: true, body: true, forceOverrideHeaders: false, forceOverrideBody: false,
+			});
+		}
+		assert.equal(summarizeRouteCustomParams('{"headers":{"X-Example":""}}').headers, true);
+		assert.equal(summarizeRouteCustomParams('{"headers":{"X-Example":"demo"}}').body, false);
+		assert.equal(summarizeRouteCustomParams('{"body":{"stream":false}}').headers, false);
+		assert.equal(summarizeRouteCustomParams('{"body":{"stream":false}}').body, true);
+	});
+
+	it('ignores empty, invalid and metadata-only configurations', () => {
+		for (const raw of [null, '', '{}', '[]', 'null', '42', 'invalid', '{"headers":{},"body":{}}', '{"force_override":{"headers":true,"body":true}}']) {
+			const summary = summarizeRouteCustomParams(raw);
+			assert.equal(summary.headers, false);
+			assert.equal(summary.body, false);
+		}
+	});
+
+	it('keeps force override hints specific to each side', () => {
+		assert.deepEqual(summarizeRouteCustomParams('{"headers":{"X-Example":"demo"},"body":{"temperature":0},"force_override":{"headers":true,"body":false}}'), {
+			headers: true, body: true, forceOverrideHeaders: true, forceOverrideBody: false,
+		});
+	});
+});
+
+
+describe('route configuration availability', () => {
+	it('requires an enabled route and a provider that is not disabled', () => {
+		assert.equal(isRouteConfigurationAvailable({ status: 'active' }, { status: 'active' }), true);
+		assert.equal(isRouteConfigurationAvailable({ status: 'active' }, { status: 'disabled' }), false);
+		assert.equal(isRouteConfigurationAvailable({ status: 'disabled' }, { status: 'active' }), false);
+		assert.equal(isRouteConfigurationAvailable({ status: 'disabled' }, { status: 'disabled' }), false);
+		assert.equal(isRouteConfigurationAvailable({ status: 'active' }, undefined), true);
 	});
 });

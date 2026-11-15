@@ -9,6 +9,7 @@ import {
 	resolveProviderUpstreamSecret,
 	routeCustomParamsBody,
 } from '@octafuse/core';
+import { isDashScopeAsyncFileAdapter } from '@octafuse/core/adapters/registry';
 import { mergeRouteRequestBody } from '@octafuse/core/route-custom-params';
 import {
 	AUDIO_SPEECH_KNOWN_KEYS,
@@ -19,7 +20,7 @@ import {
 	pickExtraFields,
 	protectedUpstreamPathsForRoute,
 } from '@octafuse/core/upstream-extra-fields';
-import { isAudioModel as isCatalogAudioModel, isImageGenerationModel } from '@octafuse/core/db/model-modalities';
+import { resolveModelKind, type ModelKind } from '@octafuse/core/db/model-kind';
 import {
 	type GeminiContentAction,
 	prepareGeminiUpstreamFetch,
@@ -45,6 +46,20 @@ import {
 	fillMiniMaxSpeechDefaults,
 } from '@octafuse/core/minimax-openai';
 import {
+	ELEVENLABS_ASR_DROPPED_FORM_KEYS,
+	ElevenLabsOpenAiClientError,
+	assertElevenLabsAsrNotWebhook,
+	buildElevenLabsTtsRequestFromOpenAi,
+	resolveElevenLabsAsrMapping,
+	splitElevenLabsTtsQuery,
+} from '@octafuse/core/elevenlabs-openai';
+import {
+	ELEVENLABS_TTS_VARIANTS,
+	elevenLabsTtsVariantSuffix,
+	isValidElevenLabsVoiceId,
+	type ElevenLabsTtsVariant,
+} from '@octafuse/core/elevenlabs-native';
+import {
 	VolcengineOpenAiClientError,
 	buildVolcengineImageBodyFromOpenAi,
 } from '@octafuse/core/volcengine-openai';
@@ -62,7 +77,7 @@ import {
 	openaiEditImageFormField,
 	type ImageOperation,
 } from '@/lib/image-generations';
-import { modelKindFromFlags, resolveOpenaiUpstreamCapability } from '@/lib/invoke-kind';
+import { isAudioKind, resolveOpenaiUpstreamCapability, type GeminiEmbedAction } from '@/lib/invoke-kind';
 import { AdminServiceError, badRequest, notFound } from './errors';
 import { buildPlaygroundDashScopeImageRequest } from './playground-dashscope-image';
 import { isPendingProviderImportApiKey } from '@octafuse/core/db/provider-key-utils';
@@ -81,10 +96,8 @@ export type PlaygroundResolvedRoute = {
 	providerApiKey: string;
 	providerModelName: string;
 	customParams: Record<string, unknown> | null;
-	/** Catalog model is image-generation (`output_modalities` includes image). */
-	isImageModel: boolean;
-	/** Catalog model is an audio endpoint model (ASR or TTS). */
-	isAudioModel: boolean;
+	/** 目录模型类型（`resolveModelKind`；无目录模型时为 llm）。 */
+	modelKind: ModelKind;
 };
 
 type JsonObject = Record<string, unknown>;
@@ -200,17 +213,13 @@ async function resolvePlaygroundRouteFields(
 
 	const model = await repos.models.getModelDetailWithRouteCounts(row.model_id);
 	if (isDraft && !model) throw badRequest('Model not found');
-	const isImageModel = model
-		? isImageGenerationModel({
+	const modelKind: ModelKind = model
+		? resolveModelKind({
 				output_modalities: model.output_modalities as string | null | undefined,
+				input_modalities: model.input_modalities as string | null | undefined,
 				pricing_profile: model.pricing_profile as string | null | undefined,
 		  })
-		: false;
-	const isAudioModel = model
-		? isCatalogAudioModel({
-				pricing_profile: model.pricing_profile as string | null | undefined,
-		  })
-		: false;
+		: 'llm';
 
 	return {
 		upstreamProtocol: protocol,
@@ -221,8 +230,7 @@ async function resolvePlaygroundRouteFields(
 		providerApiKey: apiKey,
 		providerModelName: row.provider_model_name,
 		customParams,
-		isImageModel,
-		isAudioModel,
+		modelKind,
 	};
 }
 
@@ -262,9 +270,10 @@ function stripApiKeyFromUrlForHeader(urlString: string): string {
 /** Playground Gemini 分支：按 endpoints 解析 URL 与 headers（与 Proxy 一致）。 */
 export function buildPlaygroundGeminiUpstreamRequest(
 	route: PlaygroundResolvedRoute,
-	action: GeminiContentAction,
+	action: GeminiContentAction | GeminiEmbedAction,
 ): { url: string; headers: Record<string, string> } {
-	const resolvedUrl = resolveUpstreamEndpoint('gemini', 'models.generate', route.providerEndpoints, {
+	const capability = action === 'embedContent' || action === 'batchEmbedContents' ? 'models.embed' : 'models.generate';
+	const resolvedUrl = resolveUpstreamEndpoint('gemini', capability, route.providerEndpoints, {
 		model: route.providerModelName,
 		action,
 		providerId: route.providerId,
@@ -289,9 +298,11 @@ export type PlaygroundInvokeInput = (
 	body: Record<string, unknown>;
 	/** 仅 `upstream_protocol === gemini` 时使用；缺省为 `generateContent`。 */
 	geminiAction?: GeminiContentAction;
+	/** Gemini 向量：缺省按 body 是否含 `requests` 推断 */
+	geminiEmbedAction?: GeminiEmbedAction;
 	/**
 	 * Image models: `generations` (JSON) or `edits` (multipart).
-	 * Default: generations when `isImageModel`, otherwise ignored.
+	 * Default: generations when `modelKind === 'image'`, otherwise ignored.
 	 * For edits, `body.image` / `body.images` should be data URL string(s).
 	 */
 	imageOperation?: ImageOperation;
@@ -857,7 +868,7 @@ export function buildPlaygroundDashScopeAsyncAsrRequest(
 	route: PlaygroundResolvedRoute,
 	body: Record<string, unknown>,
 ): PlaygroundDashScopeSyncAsrRequest {
-	if (route.upstreamOperation !== 'audio.transcriptions.async' || route.adapter !== 'dashscope-asr-file-async') {
+	if (route.upstreamOperation !== 'audio.transcriptions.async' || !isDashScopeAsyncFileAdapter(route.adapter)) {
 		throw badRequest(`Playground does not support DashScope async adapter ${JSON.stringify(route.adapter)}`);
 	}
 	const fileUrl = typeof body.file_url === 'string' ? body.file_url.trim() : '';
@@ -1034,7 +1045,7 @@ export async function invokePlaygroundUpstream(
 	const start = Date.now();
 
 	if (
-		route.isImageModel &&
+		route.modelKind === 'image' &&
 		route.upstreamProtocol !== 'openai' &&
 		route.upstreamProtocol !== 'dashscope' &&
 		route.upstreamProtocol !== 'minimax' &&
@@ -1046,22 +1057,31 @@ export async function invokePlaygroundUpstream(
 		);
 	}
 	if (
-		route.isAudioModel &&
+		isAudioKind(route.modelKind) &&
 		route.upstreamProtocol !== 'openai' &&
 		route.upstreamProtocol !== 'dashscope' &&
-		route.upstreamProtocol !== 'minimax'
+		route.upstreamProtocol !== 'minimax' &&
+		route.upstreamProtocol !== 'elevenlabs'
 	) {
-		throw badRequest('Audio models require upstream_protocol=openai, dashscope, or minimax.');
+		throw badRequest('Audio models require upstream_protocol=openai, dashscope, minimax, or elevenlabs.');
 	}
 
 	const imageOperation: ImageOperation | null =
-		route.isImageModel && !route.isAudioModel ? (input.imageOperation === 'edits' ? 'edits' : 'generations') : null;
+		route.modelKind === 'image' ? (input.imageOperation === 'edits' ? 'edits' : 'generations') : null;
 
-	const invokeKind = modelKindFromFlags(route.isAudioModel, route.isImageModel);
+	if (
+		route.modelKind === 'embedding' &&
+		route.upstreamProtocol !== 'openai' &&
+		route.upstreamProtocol !== 'gemini'
+	) {
+		throw badRequest('Embedding models require upstream_protocol=openai or gemini.');
+	}
+
+	const invokeKind = route.modelKind;
 
 	switch (route.upstreamProtocol) {
 		case 'openai': {
-			if (route.isAudioModel) {
+			if (isAudioKind(route.modelKind)) {
 				if (route.upstreamOperation === 'audio.speech') {
 					const request = buildPlaygroundOpenAiSpeechRequest(route, userBody);
 					url = request.url;
@@ -1080,7 +1100,7 @@ export async function invokePlaygroundUpstream(
 				try {
 					url = resolveUpstreamEndpoint(
 						'openai',
-						resolveOpenaiUpstreamCapability({ kind: 'audio', audioOperation: 'transcriptions' }),
+						resolveOpenaiUpstreamCapability({ kind: 'asr' }),
 						route.providerEndpoints,
 						{
 							providerId: route.providerId,
@@ -1180,7 +1200,7 @@ export async function invokePlaygroundUpstream(
 			}
 
 			const capability = resolveOpenaiUpstreamCapability({
-				kind: invokeKind === 'image' ? 'image' : 'llm',
+				kind: invokeKind === 'embedding' ? 'embedding' : invokeKind === 'image' ? 'image' : 'llm',
 				imageOperation: imageOperation === 'generations' ? 'generations' : undefined,
 				llmOperation: route.upstreamOperation === 'responses' ? 'responses' : 'chat',
 			});
@@ -1234,7 +1254,31 @@ export async function invokePlaygroundUpstream(
 			break;
 		}
 		case 'gemini': {
-			const action: GeminiContentAction = route.isImageModel
+			if (route.modelKind === 'embedding') {
+				const embedAction: GeminiEmbedAction =
+					input.geminiEmbedAction ?? (Array.isArray(merged.requests) ? 'batchEmbedContents' : 'embedContent');
+				let embedRequest: { url: string; headers: Record<string, string> };
+				try {
+					embedRequest = buildPlaygroundGeminiUpstreamRequest(route, embedAction);
+				} catch (e) {
+					throw badRequest(e instanceof Error ? e.message : 'Failed to resolve Gemini embed URL');
+				}
+				url = embedRequest.url;
+				headers = embedRequest.headers;
+				const embedModel = `models/${route.providerModelName}`;
+				const embedBody: Record<string, unknown> = { ...merged };
+				if (embedAction === 'batchEmbedContents' && Array.isArray(embedBody.requests)) {
+					embedBody.requests = embedBody.requests.map((item) =>
+						isPlainObject(item) ? { ...item, model: embedModel } : item,
+					);
+				} else if ('model' in embedBody) {
+					embedBody.model = embedModel;
+				}
+				fetchBody = JSON.stringify(embedBody);
+				upstreamWireBodyJson = fetchBody;
+				break;
+			}
+			const action: GeminiContentAction = route.modelKind === 'image'
 				? 'generateContent'
 				: input.geminiAction === 'streamGenerateContent'
 					? 'streamGenerateContent'
@@ -1275,7 +1319,7 @@ export async function invokePlaygroundUpstream(
 				upstreamWireBodyJson = request.wireBodyJson;
 				break;
 			}
-			if (route.isImageModel) {
+			if (route.modelKind === 'image') {
 				if (imageOperation === 'edits') {
 					throw badRequest(
 						'DashScope image routes only support generations (use JSON image for image-to-image).',
@@ -1288,7 +1332,7 @@ export async function invokePlaygroundUpstream(
 				upstreamWireBodyJson = request.wireBodyJson;
 				break;
 			}
-			if (!route.isAudioModel) {
+			if (!isAudioKind(route.modelKind)) {
 				throw badRequest('DashScope Playground routes must use an image or audio catalog model');
 			}
 			if (route.upstreamOperation === 'audio.speech') {
@@ -1343,7 +1387,7 @@ export async function invokePlaygroundUpstream(
 				upstreamWireBodyJson = fetchBody;
 				break;
 			}
-			if (!route.isImageModel || route.upstreamOperation !== 'images.generations' || route.adapter !== 'passthrough') {
+			if (route.modelKind !== 'image' || route.upstreamOperation !== 'images.generations' || route.adapter !== 'passthrough') {
 				throw badRequest('Volcengine Playground routes only support passthrough images.generations');
 			}
 			try {
@@ -1418,8 +1462,8 @@ export async function invokePlaygroundUpstream(
 			}
 			if (
 				passthrough &&
-				((route.isAudioModel && route.upstreamOperation === 'audio.speech') ||
-					(route.isImageModel && route.upstreamOperation === 'images.generations'))
+				((isAudioKind(route.modelKind) && route.upstreamOperation === 'audio.speech') ||
+					(route.modelKind === 'image' && route.upstreamOperation === 'images.generations'))
 			) {
 				const capability =
 					route.upstreamOperation === 'audio.speech' ? 'audio.speech' : 'images.generations';
@@ -1439,7 +1483,7 @@ export async function invokePlaygroundUpstream(
 				upstreamWireBodyJson = fetchBody;
 				break;
 			}
-			if (!route.isAudioModel || route.upstreamOperation !== 'audio.transcriptions') {
+			if (!isAudioKind(route.modelKind) || route.upstreamOperation !== 'audio.transcriptions') {
 				throw badRequest(
 					'MiniMax Playground routes support audio.transcriptions, audio.speech, or images.generations',
 				);
@@ -1504,6 +1548,171 @@ export async function invokePlaygroundUpstream(
 					adapter: route.adapter,
 					response_format: responseFormat || undefined,
 					language,
+					file: `${collected.file.filename} (${collected.file.bytes.byteLength} bytes, ${collected.file.mimeType})`,
+				},
+				null,
+				2,
+			);
+			break;
+		}
+		case 'elevenlabs': {
+			if (!isAudioKind(route.modelKind)) {
+				throw badRequest('ElevenLabs Playground routes must use an audio catalog model');
+			}
+			const passthrough = route.adapter === 'passthrough';
+			if (route.upstreamOperation === 'audio.speech') {
+				if (!passthrough && route.adapter !== 'elevenlabs-tts') {
+					throw badRequest(`Playground does not support ElevenLabs audio adapter ${JSON.stringify(route.adapter)}`);
+				}
+				let voiceId: string;
+				let pathSuffix: string;
+				let query: Record<string, string>;
+				let upstreamBody: Record<string, unknown>;
+				try {
+					if (passthrough) {
+						// 原生透传：voice_id、variant、output_format 等路径 / query 参数从 body 里取出，其余原样作为 JSON body。
+						const { voice_id, variant, output_format, ...rest } = merged;
+						voiceId = typeof voice_id === 'string' ? voice_id.trim() : '';
+						if (!isValidElevenLabsVoiceId(voiceId)) {
+							throw badRequest('ElevenLabs speech requires body.voice_id (the ElevenLabs voice ID)');
+						}
+						const variantName = typeof variant === 'string' && variant.trim() ? variant.trim() : 'speech';
+						if (!(ELEVENLABS_TTS_VARIANTS as readonly string[]).includes(variantName)) {
+							throw badRequest(`body.variant must be one of ${ELEVENLABS_TTS_VARIANTS.join(', ')}`);
+						}
+						pathSuffix = elevenLabsTtsVariantSuffix(variantName as ElevenLabsTtsVariant);
+						const split = splitElevenLabsTtsQuery(rest);
+						query = {
+							...split.query,
+							...(typeof output_format === 'string' && output_format.trim()
+								? { output_format: output_format.trim() }
+								: {}),
+						};
+						upstreamBody = { ...split.body, model_id: route.providerModelName };
+					} else {
+						const built = buildElevenLabsTtsRequestFromOpenAi({
+							model: route.providerModelName,
+							text: typeof userBody.input === 'string' ? userBody.input : '',
+							voiceId:
+								typeof userBody.voice === 'string'
+									? userBody.voice.trim()
+									: userBody.voice != null && typeof userBody.voice === 'object' && !Array.isArray(userBody.voice)
+										? String((userBody.voice as Record<string, unknown>).id ?? '').trim()
+										: '',
+							responseFormat: typeof userBody.response_format === 'string' ? userBody.response_format : 'mp3',
+							speed: userBody.speed == null ? 1 : Number(userBody.speed),
+							stream: userBody.stream_format === 'sse',
+							instructions: typeof userBody.instructions === 'string' ? userBody.instructions : undefined,
+						});
+						const split = splitElevenLabsTtsQuery(
+							applyPlaygroundUpstreamBody({
+								route,
+								built: built.body,
+								extras: playgroundExtraFields(userBody, AUDIO_SPEECH_KNOWN_KEYS),
+							}),
+						);
+						voiceId = built.voiceId;
+						pathSuffix = built.pathSuffix;
+						query = { ...split.query, ...built.query };
+						upstreamBody = { ...split.body, model_id: route.providerModelName };
+					}
+				} catch (error) {
+					if (error instanceof ElevenLabsOpenAiClientError) throw badRequest(error.message);
+					throw error;
+				}
+				try {
+					const resolved = new URL(
+						resolveUpstreamEndpoint('elevenlabs', 'audio.speech', route.providerEndpoints, {
+							providerId: route.providerId,
+							voiceId,
+						}),
+					);
+					resolved.pathname = resolved.pathname.replace(/\/+$/, '') + pathSuffix;
+					for (const [key, value] of Object.entries(query)) resolved.searchParams.set(key, value);
+					url = resolved.toString();
+				} catch (e) {
+					throw badRequest(e instanceof Error ? e.message : 'Failed to resolve ElevenLabs upstream URL');
+				}
+				headers = {
+					'Content-Type': 'application/json',
+					'xi-api-key': route.providerApiKey,
+				};
+				fetchBody = JSON.stringify(upstreamBody);
+				upstreamWireBodyJson = fetchBody;
+				break;
+			}
+			if (route.upstreamOperation !== 'audio.transcriptions') {
+				throw badRequest('ElevenLabs Playground routes support audio.transcriptions or audio.speech');
+			}
+			if (!passthrough && route.adapter !== 'elevenlabs-asr-file') {
+				throw badRequest(`Playground does not support ElevenLabs audio adapter ${JSON.stringify(route.adapter)}`);
+			}
+			const collected = collectAudioFileFromBody(merged);
+			if (!collected.ok) throw badRequest(collected.error);
+			try {
+				assertElevenLabsAsrNotWebhook(merged.webhook);
+			} catch (error) {
+				if (error instanceof ElevenLabsOpenAiClientError) throw badRequest(error.message);
+				throw error;
+			}
+			try {
+				url = resolveUpstreamEndpoint('elevenlabs', 'audio.transcriptions', route.providerEndpoints, {
+					providerId: route.providerId,
+				});
+			} catch (e) {
+				throw badRequest(e instanceof Error ? e.message : 'Failed to resolve ElevenLabs transcription URL');
+			}
+			const mapped = passthrough
+				? null
+				: resolveElevenLabsAsrMapping(
+						typeof merged.response_format === 'string' ? merged.response_format : undefined,
+					);
+			const language =
+				typeof merged.language_code === 'string'
+					? merged.language_code.trim()
+					: typeof merged.language === 'string'
+						? merged.language.trim()
+						: '';
+			const fd = new FormData();
+			fd.append('model_id', route.providerModelName);
+			const skipped = new Set<string>([
+				'model',
+				'model_id',
+				'file',
+				'audio',
+				'file_name',
+				'filename',
+				'webhook',
+				...(passthrough
+					? ['language']
+					: ['timestamps_granularity', 'language_code', ...ELEVENLABS_ASR_DROPPED_FORM_KEYS]),
+			]);
+			for (const [key, value] of Object.entries(merged)) {
+				if (skipped.has(key)) continue;
+				if (typeof value === 'string' && value.startsWith('data:')) continue;
+				appendOptionalFormString(fd, key, value);
+				if (typeof value === 'boolean') fd.append(key, String(value));
+			}
+			if (!passthrough) {
+				if (language) fd.append('language_code', language);
+				fd.append('timestamps_granularity', mapped!.timestampsGranularity);
+				if (mapped!.diarize) fd.set('diarize', 'true');
+			}
+			const copy = collected.file.bytes.buffer.slice(
+				collected.file.bytes.byteOffset,
+				collected.file.bytes.byteOffset + collected.file.bytes.byteLength,
+			) as ArrayBuffer;
+			const file = new File([copy], collected.file.filename, { type: collected.file.mimeType });
+			fd.append('file', file, collected.file.filename);
+			headers = { 'xi-api-key': route.providerApiKey };
+			fetchBody = fd;
+			upstreamWireBodyJson = JSON.stringify(
+				{
+					__playground_multipart: true,
+					operation: 'audio.transcriptions',
+					model_id: route.providerModelName,
+					adapter: route.adapter,
+					language_code: language || undefined,
 					file: `${collected.file.filename} (${collected.file.bytes.byteLength} bytes, ${collected.file.mimeType})`,
 				},
 				null,

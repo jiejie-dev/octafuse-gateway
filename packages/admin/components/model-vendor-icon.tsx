@@ -27,15 +27,17 @@ const VENDOR_VISUALS: Record<string, IconVisual> = {
 	bytedance: { url: vendorIconAssets.bytedance, accent: '#00c8d7' },
 	cerebras: { url: vendorIconAssets.cerebras, accent: '#f15a24' },
 	cohere: { url: vendorIconAssets.cohere, accent: '#39594d' },
-	commandcode: { accent: '#111827' },
+	commandcode: { url: vendorIconAssets.commandcode, accent: '#000000' },
 	deepinfra: { url: vendorIconAssets.deepinfra, accent: '#0ea5e9' },
 	deepseek: { url: vendorIconAssets.deepseek, accent: '#4d6bfe' },
+	elevenlabs: { url: vendorIconAssets.elevenlabs, accent: '#111827' },
 	fireworks: { url: vendorIconAssets.fireworks, accent: '#ff5f56' },
 	google: { url: vendorIconAssets.google, accent: '#4285f4' },
 	groq: { url: vendorIconAssets.groq, accent: '#f55036' },
 	huggingface: { url: vendorIconAssets.huggingface, accent: '#ff9d00' },
 	huawei: { url: vendorIconAssets.huawei, accent: '#cf0a2c' },
 	ibm: { url: vendorIconAssets.ibm, accent: '#0f62fe' },
+	kingsoft: { url: vendorIconAssets.kingsoft, accent: '#e6002d' },
 	meituan: { url: vendorIconAssets.meituan, accent: '#ffd100' },
 	meta: { url: vendorIconAssets.meta, accent: '#0866ff' },
 	minimax: { url: vendorIconAssets.minimax, accent: '#f25c54' },
@@ -45,13 +47,14 @@ const VENDOR_VISUALS: Record<string, IconVisual> = {
 	nvidia: { url: vendorIconAssets.nvidia, accent: '#76b900' },
 	ollama: { url: vendorIconAssets.ollama, accent: '#7c8ca1' },
 	openai: { url: vendorIconAssets.openai, accent: '#10a37f' },
+	opendesign: { url: vendorIconAssets.opendesign, accent: '#26251e' },
 	opencode: { url: vendorIconAssets.opencode, accent: '#f97316' },
 	openrouter: { url: vendorIconAssets.openrouter, accent: '#6366f1' },
 	other: { accent: '#64748b' },
 	perplexity: { url: vendorIconAssets.perplexity, accent: '#20b8cd' },
 	qiniu: { url: vendorIconAssets.qiniu, accent: '#00a0e9' },
 	sambanova: { url: vendorIconAssets.sambanova, accent: '#ee4c2c' },
-	scnet: { accent: '#1b6cb5' },
+	scnet: { url: vendorIconAssets.scnet, accent: '#b01f24' },
 	siliconflow: { url: vendorIconAssets.siliconflow, accent: '#6d5dfc' },
 	stability: { url: vendorIconAssets.stability, accent: '#7c3aed' },
 	stepfun: { url: vendorIconAssets.stepfun, accent: '#2f6bff' },
@@ -59,6 +62,7 @@ const VENDOR_VISUALS: Record<string, IconVisual> = {
 	together: { url: vendorIconAssets.together, accent: '#0f62fe' },
 	vercel: { url: vendorIconAssets.vercel, accent: '#000000' },
 	volcengine: { url: vendorIconAssets.volcengine, accent: '#00c8d7' },
+	wangsu: { url: vendorIconAssets.wangsu, accent: '#005bac' },
 	xai: { url: vendorIconAssets.xai, accent: '#6b7280' },
 	xiaomi: { url: vendorIconAssets.xiaomi, accent: '#ff6900' },
 	zenmux: { url: vendorIconAssets.zenmux, accent: '#7c5cff' },
@@ -87,8 +91,8 @@ type Props = {
 };
 
 const SIZE_CLASSES = {
-	compact: { box: 'h-7 w-7', glyph: 'h-[18px] w-[18px]', text: 'text-[9px]' },
-	default: { box: 'h-8 w-8', glyph: 'h-5 w-5', text: 'text-[10px]' },
+	compact: { box: 'h-7 w-7', glyph: 'h-[18px] w-[18px]', text: 'text-xs' },
+	default: { box: 'h-8 w-8', glyph: 'h-5 w-5', text: 'text-xs' },
 	identity: { box: 'h-12 w-12', glyph: 'h-8 w-8', text: 'text-xs' },
 } as const;
 
@@ -136,7 +140,7 @@ export function VendorIcon({ vendor, iconKey, size = 'default', className }: Pro
 			{visual.url ? (
 				<span aria-hidden className={`${glyph} block`} style={maskStyle(visual.url, visual.accent)} />
 			) : (
-				<span aria-hidden className={`${text} font-bold leading-none`} style={{ color: visual.accent }}>
+				<span aria-hidden className={`${text} font-semibold leading-none`} style={{ color: visual.accent }}>
 					{initials(label)}
 				</span>
 			)}

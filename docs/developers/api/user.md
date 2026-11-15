@@ -408,7 +408,7 @@ Admin 中 Provider 的权威配置为 **`providers.endpoints`** JSON（迁移 `0
 
 OpenAI 兼容的模型列表接口。返回网关中 **至少有一条活跃路由** 的模型（模型集合全量可见，不按 API Key 过滤）。`model_info.discounts` 会按 route group 叠该 Key 所属用户的 `charged_cost_factors`（具体分组，其次 `"*"`，数字覆盖全部分组）；某个分组未命中时与公开目录倍率一致。本接口与 `GET /v1/me` 一样不计入 Key / 用户 RPM，额度用尽时仍可访问。
 
-面向 Chat Completions / Agent 的默认行为：**仅返回 LLM**（排除文生图、ASR 与 TTS；多模态「看图」LLM 仍会返回）。文生图模型（如 `gpt-image-2`）请使用 `POST /v1/images/*` 或 `kind=image`；语音转写与语音合成请使用 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech` 或 `kind=audio`（与管理后台 Kind 一致，同时包含 ASR 与 TTS）；`kind=all` 不过滤。没有单独的 `kind=tts` / `kind=speech`。
+面向 Chat Completions / Agent 的默认行为：**仅返回 LLM**（排除文生图、ASR、TTS 与向量模型；多模态「看图」LLM 仍会返回）。文生图模型（如 `gpt-image-2`）请使用 `POST /v1/images/*` 或 `kind=image`；语音转写请使用 `POST /v1/audio/transcriptions` 或 `kind=asr`，语音合成请使用 `POST /v1/audio/speech` 或 `kind=tts`；`kind=audio` 是同时包含 ASR 与 TTS 的兼容写法；`kind=all` 不过滤。类型判定规则见 [模型类型](../reference/model-kinds.md)。向量（Embedding）模型使用 `POST /v1/embeddings`、Gemini `:embedContent` / `:batchEmbedContents` 或 `kind=embedding`。
 
 `model_info.inbound` 是**请求入口**（`protocol` + `operation`），按当前可见路由列出 LLM 文本入口以及文生图 / ASR / TTS operation。它们不是 `GET /catalog/models` 的上游 `protocols`。公开目录的 `inbound` 与此同形。选哪条入口以及思考档位仍由客户端维护，本接口不返回 `thinking_config`。
 
@@ -423,7 +423,7 @@ GET /v1/models
 | 参数 | 说明 |
 |------|------|
 | `route_groups` | CSV，大小写不敏感。未传 → 默认 `default,free`；传入后仅保留匹配的 group（无匹配则该模型不出现） |
-| `kind` | `llm`（**默认**）仅文本/多模态 LLM（排除文生图、ASR、TTS）；`image` 仅文生图；`audio` 语音转写 ASR **与**语音合成 TTS（与管理后台 Kind 对齐）；`all` 不过滤 kind。非法值回退为 `llm`。没有 `kind=tts` / `kind=speech` |
+| `kind` | `llm`（**默认**）仅文本/多模态 LLM（排除文生图、ASR、TTS）；`image` 仅文生图；`asr` 仅语音识别；`tts` 仅语音合成；`audio` 为 ASR **与** TTS 的兼容别名；`embedding` 仅向量；`all` 不过滤 kind。非法值回退为 `llm`。取值与管理后台 Kind 一致，见 [模型类型](../reference/model-kinds.md) |
 
 ### 响应
 
@@ -455,7 +455,6 @@ GET /v1/models
         },
         "input_price": 0.01,
         "output_price": 0.01,
-        "description": "智谱 GLM-4 通用模型",
         "input_modalities": ["text", "image", "file"],
         "output_modalities": ["text"],
         "released_at": "2024-06-05",
@@ -491,12 +490,11 @@ GET /v1/models
 | `pricing_profile` | object \| null | 解析后的模型主定价（与 Catalog 同形：`{ "tiers": [ { "upto", "label", "input_price", "output_price", … } ], "schedule"?: [ { "start", "end", "factor", "days"? } ] }`）；非法 JSON 为 `null`。**末档 `upto` 为 `null` 表示开放上界**；完整阶梯与 cache 价以此为准。可选 `schedule` 为官方分时倍率（时区为 `BUSINESS_TIMEZONE`，不写入 JSON） |
 | `input_price` | number \| null | **兼容展示**：由 `pricing_profile` 派生（取各档中 **最低** `input_price` 所在档的输入价，**不含**官方时段）；无合法 profile 时为 `null` |
 | `output_price` | number \| null | **兼容展示**：与上档同行的输出价（$/1M），同样不含官方时段 |
-| `description` | string \| null | 模型描述 |
 | `input_modalities` | string[] \| null | 支持的输入模态（OpenRouter 风格）：`text`、`image`、`audio`、`video`、`file`；客户端可据此限制附件类型 |
 | `output_modalities` | string[] \| null | 支持的输出模态：`text`、`image`、`audio` |
 | `released_at` | string \| null | 模型发布日期（`YYYY-MM-DD`） |
 | `discounts` | object | 按 `route_group` 派生的前台折扣。每个 group 含 `kind`（`flat` / `schedule`）、`timezone`、`schedule_mode`、代表路由的 `priority`/`weight`、`current` 当刻窗口，以及 `windows[]`（`catalog_factor` × `route_factor` = `composite_factor`）。代表路由取该 group 下 active 路由中 `priority` 最大、同层 `weight` 最大的一条；两者仍并列时取当刻 `composite_factor` 最小（折扣最大）的一条，倍率也相同则保持列表原顺序。官方或路由时段未覆盖的钟点会补 `catalog_factor=1` 的兜底窗（含带 `days` 的工作日高峰：工作日空隙与周末整日都会补），因此仅工作日高峰、倍率相同的官方窗不会被压成 `kind: flat`。若该用户配置了该目录模型的 `charged_cost_factors`，再按 route group 查找（具体分组，其次 `"*"`，数字覆盖全部分组）并按 `USER_CHARGED_COST_FACTOR_MODE` 叠进 **`route_factor`** 后重算 `composite_factor`（`multiply` 为路由 × 用户；`min` 取较小 Charged；`catalog_factor` 不变）。该分组未命中时与 `GET /catalog/models` 倍率一致 |
-| `inbound` | object[] | **请求入口**（客户端可打的公开路径）：`{ protocol, operation }`。聚合当前可见 `route_groups` 下 active 请求入口：LLM 文本为 `openai.chat`、`openai.responses`、`anthropic.messages`、`gemini.models.generate`；图 / 音频为 `openai.images.generations`、`openai.images.edits`、`openai.audio.transcriptions`、`openai.audio.speech`。不含 DashScope、MiniMax、火山方舟的原生透传入口。`operation=*` 在同协议没有精确入口时展开为该协议默认文本 operation（OpenAI → `chat`，Anthropic → `messages`，Gemini → `models.generate`）；同协议已有精确入口（含图 / 音频）时不再展开。列表按稳定顺序去重（LLM 文本在前，`responses` 排在 `chat` 前，随后为图 / 音频），**不是**推荐入口；选哪条由客户端决定。与 `GET /catalog/models` 的 `protocols`（**上游协议**）不同：Chat 与 Responses 都是 `openai`，必须看 `operation` |
+| `inbound` | object[] | **请求入口**（客户端可打的公开路径）：`{ protocol, operation }`。聚合当前可见 `route_groups` 下 active 请求入口：LLM 文本为 `openai.chat`、`openai.responses`、`anthropic.messages`、`gemini.models.generate`；图 / 音频为 `openai.images.generations`、`openai.images.edits`、`openai.audio.transcriptions`、`openai.audio.speech`。不含 DashScope、MiniMax、ElevenLabs、火山方舟的原生透传入口。`operation=*` 在同协议没有精确入口时展开为该协议默认文本 operation（OpenAI → `chat`，Anthropic → `messages`，Gemini → `models.generate`）；同协议已有精确入口（含图 / 音频）时不再展开。列表按稳定顺序去重（LLM 文本在前，`responses` 排在 `chat` 前，随后为图 / 音频），**不是**推荐入口；选哪条由客户端决定。与 `GET /catalog/models` 的 `protocols`（**上游协议**）不同：Chat 与 Responses 都是 `openai`，必须看 `operation` |
 | `metadata` | object \| undefined | 扩展元数据 |
 
 ### 示例
@@ -510,8 +508,11 @@ curl http://localhost:8787/v1/models \
 curl "http://localhost:8787/v1/models?kind=image" \
   -H "Authorization: Bearer sk-xxx..."
 
-# 音频：ASR 与 TTS
-curl "http://localhost:8787/v1/models?kind=audio" \
+# 仅语音识别 / 仅语音合成（kind=audio 同时返回两者）
+curl "http://localhost:8787/v1/models?kind=asr" \
+  -H "Authorization: Bearer sk-xxx..."
+
+curl "http://localhost:8787/v1/models?kind=tts" \
   -H "Authorization: Bearer sk-xxx..."
 
 # 全部 kind（再按定价 / 模态 / inbound 自行筛选）
@@ -571,7 +572,6 @@ GET /catalog/models
       },
       "inbound": [{ "protocol": "openai", "operation": "chat" }],
       "recommended_protocol": "openai",
-      "description": "智谱 GLM-4 通用模型",
       "input_modalities": ["text", "image", "file"],
       "output_modalities": ["text"],
       "released_at": "2024-06-05",
@@ -605,7 +605,7 @@ Catalog 条目同样包含 `input_modalities`、`output_modalities`、`released_
 | 认证 | 用户 API Key | **无** | Console Session 或具名 Admin API Key | Console Session 或 `users.read` |
 | `discounts` | 官方时段 × 路由 Charged，再叠该用户模型倍率 | 仅官方时段 × 路由 Charged（公共折扣） | — | 与 `/v1/models` 相同合成；**只含已配置用户倍率的模型** |
 | 默认 `route_groups` | `default,free` | 未传 → **全部** active group | — | 未传 → **全部** active group |
-| 默认 `kind` | `llm`（排除文生图、ASR、TTS；`kind=audio` = ASR + TTS） | 不过滤 kind | — | 不过滤 kind |
+| 默认 `kind` | `llm`（排除文生图、ASR、TTS、向量；`kind=asr` / `kind=tts` 分别为语音识别 / 语音合成，`kind=audio` = 两者；`kind=embedding` = 向量） | 不过滤 kind | — | 不过滤 kind |
 | 协议能力 | `inbound`（请求入口 protocol + operation） | `protocols` / `protocols_by_group`（**上游** `upstream_protocol`）以及 `inbound`（请求入口，与 `/v1/models` 同形） | 不返回 | 不返回（只 overlay `discounts`） |
 | 计入用户 RPM | 否 | 否 | 否 | 否 |
 | 主要用途 | Agent 兼容列表 | 门户 / 公开 discovery | 运维 CRUD | 用户个性化折扣 overlay |
@@ -653,7 +653,7 @@ Authorization: Bearer <USER_API_KEY>
 
 1. 校验用户 API Key；周期额度与永久额度的总余额不足 → **403** `{ "error": "Budget exceeded" }`
 2. 从 Admin `system_config` 读取搜索配置（无环境变量回退）：
-   - `WEB_SEARCH_ACTIVE`（白名单：`bocha` | `tavily` | `cleversee` | `tencent_wsa`；非法值 → **503**）
+   - `WEB_SEARCH_ACTIVE`（白名单：`bocha` | `tavily` | `cleversee` | `tencent_wsa` | `deepseek`；非法值 → **503**）。`deepseek` 引擎的上游查询词最长 128 个字符，超出部分由 Gateway 截断
    - `WEB_SEARCH_CATALOG`（JSON：按引擎存 `{ "apiKey", "metered", "standard", "charged" }`；可带兼容键 `cost`（= charged）；Active 引擎必须有非空 `apiKey`，否则 **503**）
    - 默认单价（catalog 未写价格时）三列均为 **0.001**，单位随 `BILLING_CURRENCY`
    - 兼容：若尚无 `WEB_SEARCH_CATALOG`，仍可读旧三键 `WEB_SEARCH_PROVIDER` / `WEB_SEARCH_API_KEY` / `WEB_SEARCH_COST`（仅读取，Admin 不再写入）
@@ -713,7 +713,7 @@ Authorization: Bearer <USER_API_KEY>
 
 1. 校验用户 API Key；周期额度与永久额度的总余额不足 → **403** `{ "error": "Budget exceeded" }`
 2. 从 Admin `system_config` 读取抓取配置（无环境变量回退）：
-   - `WEB_FETCH_ACTIVE`（白名单：`firecrawl` | `tavily` | `jina`；默认 `firecrawl`；非法值 → **503**）
+   - `WEB_FETCH_ACTIVE`（白名单：`firecrawl` | `tavily` | `jina` | `deepseek`；默认 `firecrawl`；非法值 → **503**）
    - `WEB_FETCH_CATALOG`（JSON：按引擎存 `{ "apiKey", "metered", "standard", "charged" }`；可带兼容键 `cost`；Active 引擎必须有非空 `apiKey`，否则 **503**）
    - 默认单价（catalog 未写价格时）三列均为 **0.002**，单位随 `BILLING_CURRENCY`
    - 兼容：若尚无 `WEB_FETCH_CATALOG`，仍可读旧三键 `WEB_FETCH_PROVIDER` / `WEB_FETCH_API_KEY` / `WEB_FETCH_COST`（仅读取，Admin 不再写入）
@@ -749,7 +749,7 @@ Authorization: Bearer <USER_API_KEY>
 
 ## Web Deep Search（Agent 工具）
 
-协议无关的产品 API，供「搜 + 读」一体的深度检索（Firecrawl Search / Jina Search）。相对普通 Web Search，结果常含页面正文，延迟与单价更高。**不是** OpenAI / Anthropic / Gemini 推理协议的一部分。
+协议无关的产品 API，供「搜 + 读」一体的深度检索（Firecrawl Search / Jina Search / DeepSeek Search）。相对普通 Web Search，结果常含页面正文，延迟与单价更高。**不是** OpenAI / Anthropic / Gemini 推理协议的一部分。
 
 ### 请求
 
@@ -776,7 +776,7 @@ Authorization: Bearer <USER_API_KEY>
 
 1. 校验用户 API Key；额度不足 → **403** `{ "error": "Budget exceeded" }`
 2. 从 Admin `system_config` 读取配置（无环境变量回退）：
-   - `WEB_DEEP_SEARCH_ACTIVE`（白名单：`firecrawl` \| `jina`；非法值 → **503**）
+   - `WEB_DEEP_SEARCH_ACTIVE`（白名单：`firecrawl` \| `jina` \| `deepseek`；非法值 → **503**）。`deepseek` 引擎的上游查询词最长 128 个字符，超出部分由 Gateway 截断
    - `WEB_DEEP_SEARCH_CATALOG`（JSON：按引擎 `{ "apiKey", "metered", "standard", "charged" }`；可带兼容键 `cost`；Active 必须有非空 `apiKey`，否则 **503**）
    - 默认单价三列均为 **0.01**（catalog 未写价格时），单位随 `BILLING_CURRENCY`
 3. 调用 Active 引擎；**仅成功**后按该引擎单价计入 `users.budget_spent`
@@ -1054,7 +1054,7 @@ Admin 中为图片模型配置 `output_modalities: ["image"]` 及对应 mode 价
 ### MiniMax 生图透传
 
 ```text
-POST /v1/minimax/image_generation
+POST /minimax/v1/image_generation
 Authorization: Bearer <USER_API_KEY>
 Content-Type: application/json
 ```
@@ -1078,7 +1078,7 @@ OpenAI SDK 使用适配器 `volcengine-image`，调用 `POST /v1/images/generati
 原生和流式走透传：
 
 ```text
-POST /v1/volcengine/images/generations
+POST /volcengine/api/v3/images/generations
 Authorization: Bearer <USER_API_KEY>
 Content-Type: application/json
 ```
@@ -1107,9 +1107,9 @@ Content-Type: application/json
 | `stream_format` | 可选；`audio`（默认）或 `sse` |
 | `instructions` | 可选；风格指令，最多 4096 个字符 |
 
-同协议 OpenAI 上游使用 `passthrough`；转到 DashScope SpeechSynthesizer、Qwen-TTS、DashScope 上的 MiniMax，或 MiniMax 官方 `t2a_v2` 时，必须选择对应的显式 adapter。MiniMax 官方适配器是 `minimax-tts`：`voice` 用 MiniMax `voice_id`，格式限 `mp3` / `pcm` / `flac` / `wav`，语速限 `0.5`–`2`，不支持 `instructions`。非流式返回音频字节；`stream_format=sse` 返回 OpenAI speech SSE。最终字符数采用上游 `extra_info.usage_characters`，缺失时不会用输入长度补算。DashScope TTS 则采用上游 `usage.characters`。
+同协议 OpenAI 上游使用 `passthrough`；转到 DashScope SpeechSynthesizer、Qwen-TTS、DashScope 上的 MiniMax，或 MiniMax 官方 `t2a_v2` 时，必须选择对应的显式 adapter。ElevenLabs 适配器是 `elevenlabs-tts`（见下文「ElevenLabs 文本转语音」）。MiniMax 官方适配器是 `minimax-tts`：`voice` 用 MiniMax `voice_id`，格式限 `mp3` / `pcm` / `flac` / `wav`，语速限 `0.5`–`2`，不支持 `instructions`。非流式返回音频字节；`stream_format=sse` 返回 OpenAI speech SSE。最终字符数采用上游 `extra_info.usage_characters`，缺失时不会用输入长度补算。DashScope TTS 则采用上游 `usage.characters`。
 
-默认 `GET /v1/models` **不含** TTS；列出 TTS 请用 `kind=audio`（同时含 ASR）或 `kind=all`。命中可见 `audio.speech` 路由时，`model_info.inbound` 会包含 `{ "protocol": "openai", "operation": "audio.speech" }`。
+默认 `GET /v1/models` **不含** TTS；列出 TTS 请用 `kind=tts`（`kind=audio` 会同时含 ASR）或 `kind=all`。命中可见 `audio.speech` 路由时，`model_info.inbound` 会包含 `{ "protocol": "openai", "operation": "audio.speech" }`。
 
 ```bash
 curl -sS "$GATEWAY_URL/v1/audio/speech" \
@@ -1124,7 +1124,7 @@ curl -sS "$GATEWAY_URL/v1/audio/speech" \
 `qwen-audio-3.0-asr-flash` 也可走原生 JSON，不经过 OpenAI multipart：
 
 ```
-POST /v1/dashscope/services/aigc/multimodal-generation/generation
+POST /dashscope/api/v1/services/aigc/multimodal-generation/generation
 Authorization: Bearer <USER_API_KEY>
 Content-Type: application/json
 ```
@@ -1136,27 +1136,30 @@ Content-Type: application/json
 实时 ASR / TTS 使用 WebSocket 入口：
 
 ```text
-wss://<gateway>/v1/dashscope/realtime?model=<gateway-model>&operation=<operation>
+# run-task 协议（Paraformer / Fun-ASR / CosyVoice 等）：模型与任务写在 run-task 帧里
+wss://<gateway>/dashscope/api-ws/v1/inference
+# Qwen-Realtime session：模型在查询参数里
+wss://<gateway>/dashscope/api-ws/v1/realtime?model=<gateway-model>
 Authorization: Bearer <USER_API_KEY>
 ```
 
-请求与上游都使用 `dashscope` 协议及同名 operation，事件和二进制音频帧保持原生语义。可用 operation、浏览器子协议鉴权、Node / Workers 运行时差异、Close 码约束与计费见 [DashScope 音频架构](../architecture/dashscope-audio.md)。
+路径与百炼官方一致，官方 SDK 只需把 base 换成网关域名加 `/dashscope`。请求与上游都使用 `dashscope` 协议，事件和二进制音频帧保持原生语义；operation 由入口与 `payload.task` 推断，客户端无需传 `operation`。旧别名 `/v1/dashscope/realtime?model=&operation=` 暂时保留。可用 operation、浏览器子协议鉴权、Node / Workers 运行时差异、Close 码约束与计费见 [DashScope 音频架构](../architecture/dashscope-audio.md)。
 
 ### DashScope 语音合成与文件转写透传
 
 | 公开路径 | operation | 说明 |
 |----------|-----------|------|
-| `POST /v1/dashscope/services/audio/tts/SpeechSynthesizer` | `audio.speech` / `audio.speech.stream` | CosyVoice 等 SpeechSynthesizer 模型。`X-DashScope-SSE: enable` 为流式，响应保持 DashScope 原文，按 `usage.characters` 计费 |
-| `POST /v1/dashscope/services/aigc/multimodal-generation/generation` | `audio.speech.multimodal` | Qwen-TTS 与百炼上的 MiniMax 语音，与同步 ASR、生图共用路径，网关按模型类型分流 |
-| `POST /v1/dashscope/services/audio/asr/transcription` | `audio.transcriptions.async` | 提交异步 filetrans 任务，立即返回任务 JSON，不计费 |
-| `GET /v1/dashscope/tasks/{taskId}?model=<gateway-model>` | `audio.transcriptions.async` | 查询任务，响应是任务 JSON；任务成功时按结果时长计费 |
+| `POST /dashscope/api/v1/services/audio/tts/SpeechSynthesizer` | `audio.speech` / `audio.speech.stream` | CosyVoice 等 SpeechSynthesizer 模型。`X-DashScope-SSE: enable` 为流式，响应保持 DashScope 原文，按 `usage.characters` 计费 |
+| `POST /dashscope/api/v1/services/aigc/multimodal-generation/generation` | `audio.speech.multimodal` | Qwen-TTS 与百炼上的 MiniMax 语音，与同步 ASR、生图共用路径，网关按模型类型分流 |
+| `POST /dashscope/api/v1/services/audio/asr/transcription` | `audio.transcriptions.async` | 提交异步 filetrans 任务，立即返回任务 JSON，不计费 |
+| `GET /dashscope/api/v1/tasks/{taskId}?model=<gateway-model>` | `audio.transcriptions.async` | 查询任务，响应是任务 JSON；任务成功时按结果时长计费 |
 
 请求与上游都是 `dashscope` 和表中的 operation，adapter 必须是 `passthrough`。网关只替换 `model`。OpenAI 客户端改用 `POST /v1/audio/speech` 或 `POST /v1/audio/transcriptions`，并在路由上选择对应的 DashScope 转换适配器。
 
 ### MiniMax 同步语音合成透传
 
 ```text
-POST /v1/minimax/t2a_v2
+POST /minimax/v1/t2a_v2
 Authorization: Bearer <USER_API_KEY>
 Content-Type: application/json
 ```
@@ -1167,11 +1170,26 @@ OpenAI 入口使用适配器 `minimax-tts`，调用上面的 `POST /v1/audio/spe
 
 文件转写透传见下文「MiniMax 文件转写透传」。
 
+### ElevenLabs 文本转语音
+
+```text
+POST /elevenlabs/v1/text-to-speech/{voice_id}
+POST /elevenlabs/v1/text-to-speech/{voice_id}/stream
+POST /elevenlabs/v1/text-to-speech/{voice_id}/with-timestamps
+POST /elevenlabs/v1/text-to-speech/{voice_id}/stream/with-timestamps
+xi-api-key: <USER_API_KEY>        # 也可用 Authorization: Bearer
+Content-Type: application/json
+```
+
+请求与上游都是 `elevenlabs` + `audio.speech`，adapter 必须是 `passthrough`；四个变体共用这一 operation。`model_id` 与 `text` 必填，`model_id` 填 Gateway 模型 ID，网关转发时换成路由上的供应商模型名。`voice_id` 只接受字母、数字、`_`、`-`。`output_format`、`enable_logging`、`optimize_streaming_latency` 作为 query 原样转发。按响应头 `x-character-count` 按字符计费，缺失时按 `text` 长度计。上游 `detail.status=quota_exceeded` 改写为 402，`too_many_concurrent_requests`、`system_busy` 改写为 429，以便故障转移。详见 [ElevenLabs 音频](../architecture/elevenlabs-audio.md)。
+
+OpenAI 入口使用适配器 `elevenlabs-tts`，调用上面的 `POST /v1/audio/speech`。`voice` 填 ElevenLabs `voice_id`；`response_format` 支持 `mp3`、`opus`、`pcm`、`wav`（`wav` 与 `pcm` 为 24 kHz），`aac` 与 `flac` 返回 400；`speed` 范围 `0.7`–`1.2`；`instructions` 返回 400。`voice_settings`、`language_code`、`seed` 等官方字段通过 `extra_body` 传入。`stream_format=sse` 返回 OpenAI speech SSE。
+
 ---
 
 ## 语音转写（Audio Transcriptions）
 
-OpenAI 兼容 Audio Transcriptions API，供桌面 Agent 语音输入等场景调用。鉴权与 Chat 相同（用户 API Key）；模型须配置请求协议为 **OpenAI** 的路由（上游可以是 OpenAI 透传，也可以经 `dashscope-asr-*`、`minimax-asr-file` 等适配器转换），且 `pricing_profile` 含有效的 Audio 计费配置（见下方双模式）。
+OpenAI 兼容 Audio Transcriptions API，供桌面 Agent 语音输入等场景调用。鉴权与 Chat 相同（用户 API Key）；模型须配置请求协议为 **OpenAI** 的路由（上游可以是 OpenAI 透传，也可以经 `dashscope-asr-*`、`minimax-asr-file`、`elevenlabs-asr-file` 等适配器转换），且 `pricing_profile` 含有效的 Audio 计费配置（见下方双模式）。
 
 ```
 POST /v1/audio/transcriptions
@@ -1185,7 +1203,7 @@ Content-Type: multipart/form-data
 |------|------|
 | `model` | 必填；支持 `id:route_group` 后缀 |
 | `file` | 同步转换链必填；音频文件（如 `webm` / `mp3` / `wav` / `ogg` / `m4a`）；Gateway 硬上限约 **25MB** |
-| `file_url` | 异步 filetrans（`dashscope-asr-file-async`）必填；公网 HTTP(S)/OSS URL。有 `file_url` 时可不传 `file` |
+| `file_url` | 异步 filetrans（Qwen3 / Qwen-Audio / Fun-ASR / Paraformer 的 async adapter）必填；公网 HTTP(S)/OSS URL。有 `file_url` 时可不传 `file` |
 | `language` | 可选；ISO-639-1（如 `zh`、`en`） |
 | `response_format` | 可选；`json`（默认）/ `text` / `srt` / `verbose_json` / `vtt` / `diarized_json`（说话人分离模型） |
 | `prompt` / `temperature` | 可选；OpenAI 透传原样转发，`minimax-asr-file` 不转发 |
@@ -1201,7 +1219,7 @@ Content-Type: multipart/form-data
 
 **时长**：两种模式都会解析时长（上游 `verbose_json` 的 `duration`，缺失时按文件字节估算），并在 `pricing_audit.duration_source` 标注来源；按秒模式用其计费，token 模式主要用于预检与审计。
 
-Admin 静态预设（`packages/admin/lib/model-presets/openai-audio.json`，与 [Speech to text](https://developers.openai.com/api/docs/guides/speech-to-text) 当前别名一致）：
+Admin 静态预设（`packages/admin/lib/model-presets/openai-audio-asr.json`，与 [Speech to text](https://developers.openai.com/api/docs/guides/speech-to-text) 当前别名一致）：
 
 | model id | 计费模式 | 上游官方价（参考） | Gateway 目录价（USD） |
 |----------|----------|-------------------|----------------------|
@@ -1250,12 +1268,35 @@ curl -sS "$GATEWAY_URL/v1/audio/transcriptions" \
   -F response_format=json
 ```
 
-默认 `GET /v1/models` **不含** ASR / TTS；列表可用 `kind=audio`（ASR + TTS，与管理后台 Kind 对齐）或 `kind=all`。命中可见 `audio.transcriptions` 路由时，`model_info.inbound` 会包含 `{ "protocol": "openai", "operation": "audio.transcriptions" }`。Admin 侧 Kind 判定依据为有效的 `audio_billing_mode`（ASR：`per_second` + `audio` 块，或 `token` + `tiers`；TTS：`per_character` + `audio`），见 [admin.md「pricing_profile」](./admin.md#pricing_profile--price_override-契约adminmodelsadminroutes)。
+默认 `GET /v1/models` **不含** ASR / TTS；列表可用 `kind=asr`（`kind=audio` 会同时含 TTS）或 `kind=all`。命中可见 `audio.transcriptions` 路由时，`model_info.inbound` 会包含 `{ "protocol": "openai", "operation": "audio.transcriptions" }`。Kind 判定规则（有效的 `audio_billing_mode` 优先，其次按模态签名兜底）见 [模型类型](../reference/model-kinds.md)；计费字段见 [admin.md「pricing_profile」](./admin.md#pricing_profile--price_override-契约adminmodelsadminroutes)。
+
+### ElevenLabs 文件转写透传
+
+```text
+POST /elevenlabs/v1/speech-to-text
+xi-api-key: <USER_API_KEY>        # 也可用 Authorization: Bearer
+Content-Type: multipart/form-data
+```
+
+请求与上游都是 `elevenlabs` + `audio.transcriptions`，adapter 必须是 `passthrough`。表单沿用 ElevenLabs 官方字段，`model_id` 必填且填 Gateway 模型 ID；`file` 与 `cloud_storage_url` / `source_url` 二选一。`webhook=true` 返回 400。响应保持上游原文，按上游 `audio_duration_secs` 按秒计费。
+
+### ElevenLabs WebSocket 透传
+
+```text
+GET /elevenlabs/v1/text-to-speech/{voice_id}/stream-input?model_id=<GATEWAY_MODEL_ID>
+GET /elevenlabs/v1/speech-to-text/realtime?model_id=<GATEWAY_MODEL_ID>
+xi-api-key: <USER_API_KEY>        # 也可用 Authorization: Bearer，或浏览器子协议 octafuse-api-key.<key>
+Upgrade: websocket
+```
+
+请求与上游分别是 `elevenlabs` + `audio.speech.realtime` / `audio.transcriptions.realtime`，adapter 必须是 `passthrough`。`model_id` 必填且填 Gateway 模型 ID（可带 `:route_group` 后缀），升级前即完成鉴权、模型类型与余额检查并选路由，失败时 Workers 部署返回 HTTP 状态码，Node 部署以关闭码 1008 关闭连接（错误文本在 close reason）；非 WebSocket 请求返回 426。帧格式沿用 ElevenLabs 官方协议。只支持单路 `stream-input`，不支持 `multi-stream-input`。会话用量由网关按客户端发出的文本字符（TTS）或音频字节折算的秒数（实时转写）估算，只做开始前的余额检查，不在会话中途截断。详见 [ElevenLabs 音频](../architecture/elevenlabs-audio.md#websocket-透传)。
+
+OpenAI 入口使用适配器 `elevenlabs-asr-file`，调用上面的 `POST /v1/audio/transcriptions`。`language` 转为 `language_code`，`prompt` 不转发；`response_format` 支持 `json`、`text`、`verbose_json`、`diarized_json`、`srt`、`vtt`，其中 `diarized_json` 会开启说话人识别，`srt` / `vtt` 由网关生成。`tag_audio_events`、`num_speakers` 等官方字段作为额外表单字段传入。
 
 ### MiniMax 文件转写透传
 
 ```text
-POST /v1/minimax/speech_to_text
+POST /minimax/v1/speech_to_text
 Authorization: Bearer <USER_API_KEY>
 Content-Type: multipart/form-data
 ```
@@ -1263,6 +1304,41 @@ Content-Type: multipart/form-data
 请求与上游都是 `minimax` + `audio.transcriptions`，adapter 必须是 `passthrough`。表单沿用 MiniMax 官方字段，网关只把 `model` 换成路由上的供应商模型名；`language` 可以放在请求头，也可以放在表单里由网关转到请求头。响应保持上游原文，按上游 `duration` 按秒计费。OpenAI 客户端改用 `POST /v1/audio/transcriptions` 和适配器 `minimax-asr-file`。详见 [MiniMax 音频](../architecture/minimax-audio.md)。
 
 ---
+
+## Embeddings（向量）
+
+需用户 Key，并由管理员为向量模型配置路由。向量模型的 `output_modalities` 为 `embedding`；默认 `GET /v1/models` 不含向量模型，列表请用 `kind=embedding` 或 `kind=all`。
+
+### OpenAI 兼容
+
+```
+POST /v1/embeddings
+```
+
+```bash
+curl -sS http://localhost:8787/v1/embeddings \
+  -H "Authorization: Bearer sk-your-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"text-embedding-3-small","input":["hello","world"],"encoding_format":"float"}'
+```
+
+- 请求体原样透传，网关只把 `model` 改写为上游模型名；`dimensions`、`encoding_format` 等字段由上游解释。
+- 路由选路、故障转移、限流与其他 OpenAI 入口一致；可选 `X-Route-Group` 指定路由组。
+- 上游需配置 `openai` 协议并启用 `embeddings` 能力：默认由 Base 派生 `{base}/embeddings`，也可在供应商里覆盖。
+
+### Gemini 原生
+
+```
+POST /v1beta/models/{model}:embedContent
+POST /v1beta/models/{model}:batchEmbedContents
+```
+
+- `embedContent` 若请求体带 `model`，会被改写为 `models/{上游模型名}`；`batchEmbedContents` 会改写每个 `requests[].model`。
+- 上游需配置 `gemini` 协议的 `models.embed` 能力，URL 模板含 `{model}` 与 `{action}`。
+
+### 计费
+
+向量只按输入 token 计费：`input_tokens × input_price × charged_factor`，输出价与缓存价为 0（模型表单中不展示）。用量取自上游响应：OpenAI `usage.prompt_tokens`（缺失时回退 `usage.total_tokens`），Gemini `usageMetadata.promptTokenCount`。上游未返回用量时该请求不计费，并在请求日志里标记为未计费。请求日志的功能标签为 `embedding`。
 
 ## 获取当前用户预算状态
 
@@ -1375,7 +1451,7 @@ LLM 及 token 模式的价格以每百万 token 为单位（per-million-token pr
 - **全部不可用**（均熔断）：网关直接返回 **429**，响应体为 `{ "error": { "code": "upstream_capacity_exhausted", ... } }`，并带 `Retry-After`；**不调用上游**。
 - **有可试路由时**：按序打上游；可重试失败则换下一 Provider；全部 attempt 失败则返回**最后一次**上游响应。
 
-**可重试并换 Provider**：上游 `429`、`5xx`、`401`、`403`、网络/`fetch` 失败（524 / fetch 仅同次 failover，不跨请求熔断）。熔断按 **`providers.id`**：429 优先读 `Retry-After` 或递增退避；401/403 约 **5min**；普通 5xx 连续 3 次后约 10s。
+**可重试并换 Provider**：上游 `429`、`5xx`、`401`、`402`（余额 / 额度用尽）、`403`、网络/`fetch` 失败（524 / fetch 仅同次 failover，不跨请求熔断）。熔断按 **`providers.id`**：429 优先读 `Retry-After` 或递增退避；401/402/403 约 **5min**；普通 5xx 连续 3 次后约 10s。
 
 **User+model 熔断**（与 provider 熔断独立，按 `userId + modelId`，退避 **20s → 1min → 3min → 5min → 10min**；见 [proxy-request-lifecycle.md](../architecture/proxy-request-lifecycle.md) §2.2）：
 

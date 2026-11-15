@@ -18,20 +18,28 @@ import {
 	formatFactorMultiplierForChip,
 	formatScheduleRange,
 	hasBasePricingInversion,
+	providerFactorChipClass,
 	resolveRouteScheduleDisplay,
 } from '../route-utils';
+import { useRoutePricingDisplay } from '../use-route-pricing-display';
 
-/** One line per period; factors are relative to that period's catalog prices. */
+/** One line per period, showing effective results or the three configured factors. */
 export function RouteTargetPricing({
 	priceOverride,
 	onEdit,
+	compact = false,
+	muted = false,
 }: {
 	priceOverride: string | null | undefined;
+	compact?: boolean;
+	muted?: boolean;
 	onEdit: () => void;
 }) {
 	const t = useTranslations('routes.flow');
 	const modal = useTranslations('routes.modal');
 	const list = useTranslations('routes.listItem');
+	const [pricingDisplay] = useRoutePricingDisplay();
+	const configuredView = pricingDisplay === 'configured';
 	const locale = useLocale();
 	const timezone = useBusinessTimezone();
 	const now = useNow({ updateInterval: 1000 });
@@ -63,7 +71,7 @@ export function RouteTargetPricing({
 		const label = (day: number) => weekdayFormatter.format(new Date(Date.UTC(2026, 0, 4 + day)));
 		return groups.map(group => group.length > 1 ? `${label(group[0])}–${label(group[group.length - 1])}` : label(group[0])).join('/');
 	};
-	const columns = 'col-span-3 grid grid-cols-subgrid items-center';
+	const columns = 'col-span-full grid grid-cols-subgrid items-center';
 	const baseProvider = isProviderFactorActive(bases, now) ? bases.providerFactor : 1;
 	const baseInversion = hasBasePricingInversion(
 		normalizeScheduleFactor(baseProvider * bases.chargedFactor),
@@ -71,47 +79,20 @@ export function RouteTargetPricing({
 	);
 
 	return (
-		<div className="overflow-x-auto border-t border-slate-100 px-2.5 py-1.5">
-			<div className="grid min-w-0 grid-cols-[minmax(max-content,1fr)_minmax(max-content,3.25rem)_minmax(max-content,3.25rem)] gap-x-1">
-				<div className={`${columns} pb-1.5 text-[10px] leading-4 text-slate-500`}>
+		<div className={`route-provider-price-well ${compact ? 'route-provider-list-pricing min-w-0 py-0.5 pr-0.5' : 'overflow-x-auto border-t border-slate-100 px-2.5 py-1.5'} ${muted ? 'grayscale' : ''}`}>
+			<div className={compact ? `route-provider-pricing-columns min-w-0 ${configuredView ? 'route-provider-pricing-configured' : ''}` : `grid min-w-0 gap-x-1 ${configuredView ? 'grid-cols-[minmax(0,1fr)_repeat(3,3.25rem)]' : 'grid-cols-[minmax(0,1fr)_repeat(2,4.5rem)]'}`}>
+				<div className={`${compact ? 'route-provider-price-heading' : ''} ${columns} pb-1.5 text-xs leading-4 text-slate-500`}>
 					<span className="inline-flex items-center gap-1">
 						<ClockIcon className="h-3 w-3" aria-hidden />{t('pricingPeriod')}
-						<InfoHintPopover label={t('effectivePricing.guide.title')} openOnHover portal align="start">
-							<h4 className="mb-3 text-sm font-semibold text-slate-900">{t('effectivePricing.guide.title')}</h4>
-							<dl className="space-y-3 text-xs leading-5">
-								<div>
-									<dt className="font-semibold text-slate-800">{t('effectivePricing.guide.periodTitle')}</dt>
-									<dd className="mt-1 space-y-1">
-										<p>{t('effectivePricing.guide.periodBody')}</p>
-										<p>{t('effectivePricing.guide.currentBody')}</p>
-										<p className="text-[11px] text-slate-500">{t('effectivePricing.guide.timezone', { timezone })}</p>
-									</dd>
-								</div>
-								<div className="border-t border-slate-100 pt-3">
-									<dt className="font-semibold text-slate-800">{t('effectivePricing.guide.factorTitle')}</dt>
-									<dd className="mt-1 space-y-1">
-										<p>{t('effectivePricing.guide.factorBody')}</p>
-										<p className="flex items-start gap-1.5 text-violet-700"><span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-violet-500" aria-hidden />{t('effectivePricing.breakdown.marker')}</p>
-										<p className="text-blue-700">{t('effectivePricing.guide.chargedFormula')}</p>
-										<p className="text-emerald-700">{t('effectivePricing.guide.meteredFormula')}</p>
-									</dd>
-								</div>
-								<div className="border-t border-slate-100 pt-3">
-									<dt className="font-semibold text-slate-800">{t('effectivePricing.guide.validityTitle')}</dt>
-									<dd className="mt-1">{t('effectivePricing.guide.validityBody')}</dd>
-								</div>
-								<div className="border-t border-slate-100 pt-3">
-									<dt className="font-semibold text-slate-800">{t('effectivePricing.guide.scopeTitle')}</dt>
-									<dd className="mt-1">{t('effectivePricing.guide.scopeBody')}</dd>
-								</div>
-							</dl>
-							<p className="mt-3 border-t border-slate-100 pt-2 text-[11px] leading-5 text-slate-500">{t('effectivePricing.guide.hint')}</p>
-						</InfoHintPopover>
 					</span>
-					{(['charged', 'metered'] as const).map(side => (
-						<span key={side} className="inline-flex items-center justify-end gap-1 whitespace-nowrap">
-							{t(`effectivePricing.${side}`)}
-						</span>
+					{configuredView ? ([
+						['pricingProviderFactor', modal('providerFactor')],
+						['pricingBillingMultiplier', modal('editor.chargedFactorLabel')],
+						['pricingCostMultiplier', modal('editor.meteredFactorLabel')],
+					] as const).map(([key, full]) => (
+						<span key={key} className="inline-flex items-center justify-end whitespace-nowrap" title={full}>{t(key)}</span>
+					)) : (['charged', 'metered'] as const).map(side => (
+						<span key={side} className="inline-flex items-center justify-end gap-1 whitespace-nowrap">{t(`effectivePricing.${side}`)}</span>
 					))}
 				</div>
 				{[null, ...windows].map((window, position) => {
@@ -133,6 +114,8 @@ export function RouteTargetPricing({
 						validity.providerStartsAt ? `${modal('providerFactorStarts')}: ${dateFormatter.format(new Date(validity.providerStartsAt))}` : '',
 						validity.providerExpiresAt ? `${modal('providerFactorExpires')}: ${dateFormatter.format(new Date(validity.providerExpiresAt))}` : '',
 					].filter(Boolean);
+					const hasValidity = Boolean(validity.providerStartsAt || validity.providerExpiresAt || validity.providerWindowInvalid);
+					const invalidOrInactive = !active || Boolean(validity.providerWindowInvalid);
 					const factors = (['charged', 'metered'] as const).map(side => {
 						const configured = side === 'charged' ? window?.charged_factor ?? bases.chargedFactor : window?.metered_factor ?? bases.meteredFactor;
 						const effective = normalizeScheduleFactor(effectiveProvider * configured);
@@ -142,32 +125,64 @@ export function RouteTargetPricing({
 						return { side, effective, configured, tooltip: `${period} · ${providerStatus} · ${formula}` };
 					});
 					return (
-						<div key={position} className={`${columns} w-full min-h-8 border-t border-dashed border-slate-100 py-1 text-left text-[11px] transition hover:bg-slate-50`}>
-							<button
-								type="button"
-								onClick={onEdit}
-								className="flex items-center gap-1 whitespace-nowrap rounded text-left text-slate-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-								title={t('editRoute')}
-								aria-label={`${t('editRoute')} · ${period}`}
-							>
-								<span className="tabular-nums">{window ? formatScheduleRange(window.start, window.end) : period}</span>
-								{window && <span className="text-[10px] text-slate-500">{formatDays(window.days)}</span>}
-								{isCurrent && <span className="rounded bg-blue-50 px-1 text-[9px] font-medium leading-4 text-blue-600">{modal('catalogScheduleNow')}</span>}
-							</button>
+						<div key={position} className={`${columns} w-full ${compact ? 'min-h-6' : 'min-h-8'} py-1 text-left text-xs transition hover:bg-slate-50 ${compact ? '' : 'border-t border-dashed border-slate-100'}`}>
+							<div className="flex min-w-0 items-center gap-1">
+								<button
+									type="button"
+									onClick={onEdit}
+									className={`flex min-w-0 items-center gap-1 rounded text-left text-slate-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-500 flex-wrap ${compact ? 'text-xs' : ''}`}
+									title={t('editRoute')}
+									aria-label={`${t('editRoute')} · ${period}`}
+								>
+									<span className={`min-w-0 tabular-nums ${compact ? '[overflow-wrap:anywhere]' : 'whitespace-nowrap'}`}>{window ? formatScheduleRange(window.start, window.end) : period}</span>
+									{window && <span className="text-xs text-slate-500">{formatDays(window.days)}</span>}
+									{isCurrent && <span className="rounded bg-gray-50 px-1 text-xs font-medium leading-4 text-gray-800">{modal('catalogScheduleNow')}</span>}
+								</button>
+							</div>
+							{configuredView ? (
+								<span className="inline-flex justify-self-end">
+									<InfoHintPopover label={`${modal('providerFactor')} ${formatFactorMultiplier(provider)}`} openOnHover portal onActivate={onEdit} icon={
+										<span className={`relative ${providerFactorChipClass(provider, active)}`}>
+											{formatFactorMultiplierForChip(provider)}
+											{hasValidity && (
+												<span
+													className={`absolute -right-1.5 -top-1.5 inline-flex h-3 w-3 items-center justify-center rounded-full bg-white ring-1 ${invalidOrInactive ? 'text-amber-500 ring-amber-300' : 'text-sky-500 ring-sky-300'}`}
+													title={t('providerFactorDeadlineMarker')}
+												>
+													<ClockIcon className="h-2.5 w-2.5" aria-hidden />
+												</span>
+											)}
+										</span>
+									}>
+										<p className="font-medium text-slate-900">{modal('providerFactor')}</p>
+										<p className="mt-1 text-xs text-slate-500">{period}</p>
+										<p className={`mt-2 text-xs ${invalidOrInactive ? 'text-amber-700' : 'text-slate-600'}`}>
+											{formatFactorMultiplier(provider)} · {timing}
+										</p>
+										<div className="mt-3 border-t border-slate-100 pt-2 text-xs leading-5 text-slate-500">
+											<p className="font-medium text-slate-700">{t('effectivePricing.breakdown.validity')}</p>
+											{validity.providerWindowInvalid ? <p>{t('effectivePricing.invalidValidity')}</p> : validityInfo.length ? validityInfo.map(line => <p key={line}>{line}</p>) : <p>{t('effectivePricing.breakdown.unlimited')}</p>}
+											{validityInfo.length > 0 && <p className="mt-1">{t('providerFactorTimezone', { timezone })}</p>}
+										</div>
+									</InfoHintPopover>
+								</span>
+							) : null}
 							{factors.map(({ side, effective, configured, tooltip }) => (
 								<span key={side} className="inline-flex justify-self-end">
-									<InfoHintPopover label={tooltip} openOnHover portal icon={
+									{configuredView ? (
+										<button type="button" onClick={onEdit} className={`route-factor-value ${factorChipClassForValue(configured, side)} focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-500`} title={tooltip} aria-label={`${t('editRoute')} · ${modal(side === 'charged' ? 'editor.chargedFactorLabel' : 'editor.meteredFactorLabel')} · ${period}`}>{formatFactorMultiplierForChip(configured)}</button>
+									) : <InfoHintPopover label={tooltip} openOnHover portal onActivate={onEdit} icon={
 										<span className="inline-flex items-center gap-1">
 											{!active && <ClockIcon className="h-3 w-3 text-amber-500" aria-hidden />}
-											<span className={`relative ${factorChipClassForValue(effective, side)}`}>
+											<span className={`route-factor-value relative ${factorChipClassForValue(effective, side)}`}>
 												{formatFactorMultiplierForChip(effective)}
 												{providerApplied && <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-violet-500 ring-1 ring-white" aria-hidden />}
 											</span>
 										</span>
 									}>
-										<p className="font-semibold text-slate-900">{t(`effectivePricing.${side}`)}</p>
-										<p className="mt-1 text-[11px] text-slate-500">{period}</p>
-										<p className={`mt-2 flex items-center gap-1.5 text-[11px] ${!active ? 'text-amber-700' : providerApplied ? 'text-violet-700' : 'text-slate-500'}`}>
+										<p className="font-medium text-slate-900">{t(`effectivePricing.${side}`)}</p>
+										<p className="mt-1 text-xs text-slate-500">{period}</p>
+										<p className={`mt-2 flex items-center gap-1.5 text-xs ${!active ? 'text-amber-700' : providerApplied ? 'text-violet-700' : 'text-slate-500'}`}>
 											{providerApplied && <span className="h-1.5 w-1.5 rounded-full bg-violet-500" aria-hidden />}
 											{providerStatus}
 										</p>
@@ -175,22 +190,22 @@ export function RouteTargetPricing({
 											<div className="flex justify-between gap-3"><dt>{modal('providerFactor')}</dt><dd className="text-right tabular-nums">{formatFactorMultiplier(provider)} · {timing}</dd></div>
 											<div className="flex justify-between gap-3"><dt>{modal(side === 'charged' ? 'editor.chargedFactorLabel' : 'editor.meteredFactorLabel')}</dt><dd className="font-mono tabular-nums">{formatFactorMultiplier(configured)}</dd></div>
 										</dl>
-										{!active && <p className="mt-2 text-[11px] leading-5 text-amber-700">{t('effectivePricing.inactiveProvider')}</p>}
-										<p className="mt-3 rounded bg-slate-50 px-2 py-2 font-mono text-sm font-semibold tabular-nums text-slate-900">{effectiveProvider} × {configured} = {effective}</p>
-										<div className="mt-3 border-t border-slate-100 pt-2 text-[11px] leading-5 text-slate-500">
+										{!active && <p className="mt-2 text-xs leading-5 text-amber-700">{t('effectivePricing.inactiveProvider')}</p>}
+										<p className="mt-3 rounded bg-slate-50 px-2 py-2 font-mono text-sm font-medium tabular-nums text-slate-900">{effectiveProvider} × {configured} = {effective}</p>
+										<div className="mt-3 border-t border-slate-100 pt-2 text-xs leading-5 text-slate-500">
 											<p className="font-medium text-slate-700">{t('effectivePricing.breakdown.validity')}</p>
 											{validity.providerWindowInvalid ? <p>{t('effectivePricing.invalidValidity')}</p> : validityInfo.length ? validityInfo.map(line => <p key={line}>{line}</p>) : <p>{t('effectivePricing.breakdown.unlimited')}</p>}
-											{validityInfo.length > 0 && <p>{t('effectivePricing.guide.timezone', { timezone })}</p>}
+											{validityInfo.length > 0 && <p>{t('providerFactorTimezone', { timezone })}</p>}
 											<p className="mt-2">{t('effectivePricing.breakdown.basis')}</p>
 										</div>
-									</InfoHintPopover>
+									</InfoHintPopover>}
 								</span>
 							))}
 						</div>
 					);
 				})}
 				{baseInversion && (
-					<span className="col-span-3 mt-1 flex items-center gap-1.5 rounded bg-amber-50 px-2 py-1 text-[10px] text-amber-800" title={list('baseInversionTooltip')}>
+					<span className="col-span-full mt-1 flex items-center gap-1.5 rounded bg-amber-50 px-2 py-1 text-xs text-amber-800" title={list('baseInversionTooltip')}>
 						<ExclamationTriangleIcon className="h-3 w-3 shrink-0" aria-hidden />
 						{list('baseInversionBadge')}
 					</span>

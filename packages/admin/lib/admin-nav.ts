@@ -21,16 +21,10 @@ export type AdminNavNameKey =
 	| 'userUsage'
 	| 'reliability'
 	| 'adminApiKeys'
-	| 'config';
+	| 'config'
+	| 'maintenance';
 
-export type AdminNavGroupKey =
-	| 'overview'
-	| 'inference'
-	| 'user'
-	| 'tools'
-	| 'analytics'
-	| 'integration'
-	| 'system';
+export type AdminNavGroupKey = 'overview' | 'models' | 'testing' | 'user' | 'tools' | 'analytics' | 'system';
 
 export interface AdminNavRoute {
 	nameKey: AdminNavNameKey;
@@ -48,11 +42,24 @@ export const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
 		items: [{ nameKey: 'dashboard', href: '/dashboard' }],
 	},
 	{
-		groupKey: 'inference',
+		groupKey: 'models',
 		items: [
 			{ nameKey: 'providers', href: '/gateway/providers' },
 			{ nameKey: 'models', href: '/gateway/models' },
 			{ nameKey: 'routes', href: '/gateway/routes' },
+		],
+	},
+	{
+		groupKey: 'tools',
+		items: [
+			{ nameKey: 'toolsConfig', href: '/gateway/tools' },
+			{ nameKey: 'mcpServers', href: '/gateway/mcp' },
+			{ nameKey: 'toolInvocations', href: '/gateway/tools/invocations' },
+		],
+	},
+	{
+		groupKey: 'testing',
+		items: [
 			{ nameKey: 'playground', href: '/gateway/playground' },
 			{ nameKey: 'simulator', href: '/gateway/simulator' },
 		],
@@ -67,14 +74,6 @@ export const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
 		],
 	},
 	{
-		groupKey: 'tools',
-		items: [
-			{ nameKey: 'toolsConfig', href: '/gateway/tools' },
-			{ nameKey: 'mcpServers', href: '/gateway/mcp' },
-			{ nameKey: 'toolInvocations', href: '/gateway/tools/invocations' },
-		],
-	},
-	{
 		groupKey: 'analytics',
 		items: [
 			{ nameKey: 'modelUsage', href: '/gateway/analytics/models' },
@@ -84,12 +83,11 @@ export const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
 		],
 	},
 	{
-		groupKey: 'integration',
-		items: [{ nameKey: 'adminApiKeys', href: '/gateway/admin-api-keys' }],
-	},
-	{
 		groupKey: 'system',
-		items: [{ nameKey: 'config', href: '/gateway/config' }],
+		items: [
+			{ nameKey: 'config', href: '/gateway/config' },
+			{ nameKey: 'adminApiKeys', href: '/gateway/admin-api-keys' },
+		],
 	},
 ];
 
@@ -97,7 +95,9 @@ export const ADMIN_NAV_ROUTES: AdminNavRoute[] = ADMIN_NAV_GROUPS.flatMap((group
 
 /** 最长前缀匹配，避免 `/gateway/tools/invocations` 落到 Configuration。 */
 export function matchAdminNavRoute(pathname: string): AdminNavRoute | null {
-	const path = pathname.split('?')[0] || '/';
+	const rawPath = pathname.split(/[?#]/)[0] || '/';
+	// Old maintenance bookmarks now belong to Configuration.
+	const path = rawPath === '/gateway/maintenance' ? '/gateway/config' : rawPath;
 	let best: AdminNavRoute | null = null;
 	for (const item of ADMIN_NAV_ROUTES) {
 		if (path === item.href || path.startsWith(`${item.href}/`)) {

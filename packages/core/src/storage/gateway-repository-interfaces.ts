@@ -1,3 +1,4 @@
+import type { DashboardOverview, DashboardOverviewWindow } from './repository-dtos';
 import type {
 	GlobalUserAuditLogRow,
 	ModelRow,
@@ -37,6 +38,7 @@ import type {
 import type { ResolvedModelSurfaceRow } from '../route-topology';
 import type {
 	RoutePoolStickyBindingRow,
+	RoutePoolStickyActiveBindingRow,
 	RoutePoolStickyBindingTargetCount,
 } from '../db/route-pool-sticky-types';
 import type {
@@ -45,6 +47,8 @@ import type {
 	InsertAdminApiKeyParams,
 } from '../db/admin-access-types';
 import type { McpServersRepository } from '../db/mcp-servers.repository';
+import type { OAuthAccessTokensRepository } from '../db/oauth-access-tokens.repository';
+import type { OAuthServerRepository } from '../db/oauth-server.repository';
 
 export interface AdminAccessRepository {
 	listApiKeys(): Promise<AdminApiKeyRow[]>;
@@ -72,7 +76,7 @@ export interface AdminAccessRepository {
 	deleteExpiredSessions(nowIso: string): Promise<void>;
 }
 
-export type { McpServersRepository };
+export type { McpServersRepository, OAuthAccessTokensRepository, OAuthServerRepository };
 
 /** 管理端分析聚合 */
 export interface AdminAnalyticsRepository {
@@ -206,7 +210,7 @@ export interface ModelsRepository {
 		contextWindow: unknown;
 		maxTokens: unknown;
 		pricingProfile?: unknown;
-		description: unknown;
+		note: unknown;
 		metadata: unknown;
 		inputModalities?: unknown;
 		outputModalities?: unknown;
@@ -214,7 +218,8 @@ export interface ModelsRepository {
 	}): Promise<void>;
 	replaceModelTags(modelId: string, tags: string[]): Promise<void>;
 	updateModelByPatch(id: string, rest: Record<string, unknown>): Promise<number>;
-	deleteModelCascade(id: string): Promise<number>;
+	/** Delete only when no active or disabled routes reference the model. Tags cascade via FK. */
+	deleteModelIfUnrouted(id: string): Promise<number>;
 }
 
 /** 推理路径：模型行（含 tags）、活跃路由列表、按 modelId 取路由 */
@@ -309,6 +314,8 @@ export interface RoutePoolStickyBindingsRepository {
 		nowIso: string;
 		/** When set, also allow overwrite of a still-valid row with this token. */
 		expectedToken?: string | null;
+		/** 明文 affinity key，供后台列出用户；缺省时保留已有值。 */
+		affinityKey?: string | null;
 	}): Promise<boolean>;
 	/** Sliding TTL renew; CAS on binding_token. Returns true when updated. */
 	touchBinding(params: {
@@ -317,6 +324,8 @@ export interface RoutePoolStickyBindingsRepository {
 		expectedToken: string;
 		expiresAt: string;
 		nowIso: string;
+		/** 补全旧行缺失的明文 affinity key（只在原值为空时写入）。 */
+		affinityKey?: string | null;
 	}): Promise<boolean>;
 	/** Clear sticky binding; CAS on binding_token. Returns true when deleted. */
 	clearBinding(params: {
@@ -339,6 +348,17 @@ export interface RoutePoolStickyBindingsRepository {
 		routePoolId: string,
 		nowIso: string
 	): Promise<RoutePoolStickyBindingTargetCount[]>;
+	/**
+	 * Page of active bindings (epoch matches pool.sticky_epoch and not expired),
+	 * most recently updated first. `total` counts all rows matching the filter.
+	 */
+	listActiveBindings(params: {
+		routePoolId: string;
+		nowIso: string;
+		limit: number;
+		offset: number;
+		routeTargetId?: string | null;
+	}): Promise<{ rows: RoutePoolStickyActiveBindingRow[]; total: number }>;
 	/** Rows that are expired or epoch-mismatched (GC debt). */
 	countStaleBindings(routePoolId: string, nowIso: string): Promise<number>;
 	/** Best-effort table hygiene; not required for correctness. */
@@ -355,7 +375,7 @@ export interface ProvidersRepository {
 		kind?: string;
 		/** `providers.endpoints` JSON 文本 */
 		endpoints: string | null;
-		description: unknown;
+		note: unknown;
 		apiKey?: string;
 		status?: string;
 	}): Promise<void>;
@@ -374,7 +394,76 @@ export type RequestLogsByKeyIdFilter = {
 	includeStatuses?: string[];
 };
 
+/** {@link RequestLogsRepository.getRequestLogSummary} 可用的分组维度。 */
+export const REQUEST_LOG_SUMMARY_DIMENSIONS = ['provider', 'model', 'user', 'provider_key', 'route_group', 'status'] as const;
+export type RequestLogSummaryDimension = (typeof REQUEST_LOG_SUMMARY_DIMENSIONS)[number];
+
+/** 汇总行的分组键字段；未参与分组的维度不出现。`null` 表示该列在日志里为空。 */
+export type RequestLogSummaryKey = {
+	provider_id?: string | null;
+	model_id?: string | null;
+	user_id?: string | null;
+	provider_key_id?: string | null;
+	route_group?: string | null;
+	status?: string | null;
+};
+
+/**
+ * 展示快照：仅在 `includeLabels` 且对应维度参与分组时出现，取组内 `MAX()`（日志写入时的名称快照，组内通常唯一）。
+ * `null` 表示组内该列全为空。
+ */
+export type RequestLogSummaryLabels = {
+	user_email?: string | null;
+	model_name?: string | null;
+	provider_name?: string | null;
+	provider_key_label?: string | null;
+};
+
+/** 汇总指标：条数与 Token 为整数，金额为 6 位小数十进制字符串（避免浮点往返）。 */
+export type RequestLogSummaryMetrics = {
+	request_count: number;
+	success_count: number;
+	error_count: number;
+	incomplete_count: number;
+	cancelled_count: number;
+	input_tokens: number;
+	output_tokens: number;
+	cache_read_tokens: number;
+	cache_write_tokens: number;
+	reasoning_tokens: number;
+	total_tokens: number;
+	standard_cost: string;
+	metered_cost: string;
+	charged_cost: string;
+	charged_wallet_cost: string;
+	/** `status = 'error'` 的日志上的 `metered_cost` / `charged_cost` 合计，已包含在上面的总额里。 */
+	error_metered_cost: string;
+	error_charged_cost: string;
+};
+
+export type RequestLogSummaryRow = RequestLogSummaryKey & RequestLogSummaryLabels & RequestLogSummaryMetrics;
+
 export interface RequestLogsRepository {
+	getDashboardOverview(options: DashboardOverviewWindow): Promise<DashboardOverview>;
+	/**
+	 * 按维度聚合区间内请求日志（所有状态都计入）。区间为半开 `[startDate, endDate)`，两端均为 ISO 8601 UTC 时刻。
+	 * 没有日志的分组不返回行；返回行数超过 `limit` 时只保证至多 `limit` 行，调用方可传 `最大值 + 1` 判断是否越界。
+	 */
+	getRequestLogSummary(options: {
+		groupBy: RequestLogSummaryDimension[];
+		startDate: string;
+		endDate: string;
+		providerIds?: string[];
+		modelId?: string;
+		modelIdPrefix?: string;
+		routeGroup?: string;
+		status?: string;
+		/** 附带展示快照（见 {@link RequestLogSummaryLabels}）。 */
+		includeLabels?: boolean;
+		limit: number;
+		/** 跳过前 N 组（按分组键排序），默认 0。 */
+		offset?: number;
+	}): Promise<RequestLogSummaryRow[]>;
 	getRequestLogsByKeyId(
 		apiKeyId: string,
 		page: number,

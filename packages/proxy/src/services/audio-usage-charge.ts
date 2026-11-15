@@ -7,6 +7,7 @@
 import type { GatewayRepositories, UpstreamProtocol } from '@octafuse/core';
 import {
 	buildAudioTokenPrecheckUsage,
+	buildSpeechTokenPrecheckUsage,
 	changedFieldsToJson,
 	computeAudioPerSecondMeteredCost,
 	computeAudioPerCharacterMeteredCost,
@@ -293,7 +294,8 @@ function buildAudioPerCharacterCosts(
 				billable_characters: billableCharacters,
 				price_per_character: pricePerCharacter,
 				minimum_characters: profile.audio.minimum_characters ?? 0,
-				usage_source: 'upstream',
+				// 实时 WebSocket 没有上游字符回执，字符数由网关按客户端发出的文本估算。
+				usage_source: billing.durationSource === 'estimated' ? 'estimated' : 'upstream',
 				supplier: {
 					path: 'profile',
 					source: 'model_x_factor',
@@ -447,7 +449,7 @@ function resolveAudioCostsForProfile(
 	billing: AudioBillingParams,
 	profile: ParsedPricingProfile | null,
 	factors: Awaited<ReturnType<typeof resolveRouteFactors>>,
-	options?: { allowTokenPrecheckEstimate?: boolean }
+	options?: { allowTokenPrecheckEstimate?: boolean; tokenPrecheckUsage?: AudioTokenUsage }
 ): AudioCostBreakdown {
 	const mode = resolveAudioBillingMode(profile);
 
@@ -459,7 +461,7 @@ function resolveAudioCostsForProfile(
 		const usage =
 			billing.tokenUsage ??
 			(options?.allowTokenPrecheckEstimate
-				? buildAudioTokenPrecheckUsage(billing.durationSeconds)
+				? (options.tokenPrecheckUsage ?? buildAudioTokenPrecheckUsage(billing.durationSeconds))
 				: null);
 		if (!usage || (usage.input_tokens === 0 && usage.output_tokens === 0 && usage.total_tokens === 0)) {
 			return zeroAudioCostBreakdown(billing, factors, 'audio_tokens', {
@@ -497,6 +499,7 @@ export async function estimateAudioSpeechCosts(
 		| 'modelPricingProfileJson'
 		| 'requestStartedAtMs'
 		| 'characters'
+		| 'tokenUsage'
 		| 'catalogModelId'
 		| 'userChargedCostFactorsJson'
 		| 'routeGroup'
@@ -520,7 +523,10 @@ export async function estimateAudioSpeechCosts(
 	);
 }
 
-/** TTS 预算预检允许用输入字符数；最终扣费仍只接受上游 usage.characters。 */
+/**
+ * TTS 预算预检允许用输入字符数估算（token 计费时按字符数估 token 上界）；
+ * 最终扣费仍只接受上游 usage.characters / token usage。
+ */
 export async function estimateAudioSpeechBudgetPrecheck(
 	repos: GatewayRepositories,
 	billing: Pick<
@@ -553,7 +559,11 @@ export async function estimateAudioSpeechBudgetPrecheck(
 		const costs = resolveAudioCostsForProfile(
 			{ ...params, routePriceOverrideJson: override },
 			profile,
-			factors
+			factors,
+			{
+				allowTokenPrecheckEstimate: true,
+				tokenPrecheckUsage: buildSpeechTokenPrecheckUsage(billing.inputCharacters),
+			}
 		);
 		if (!best || costs.chargedCost >= best.chargedCost) best = costs;
 	}

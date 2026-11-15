@@ -1,11 +1,5 @@
 import { parsePricingProfile } from '@octafuse/core/db/pricing-profile';
-import {
-	isAudioModel,
-	isAudioSpeechModel,
-	isAudioTranscriptionModel,
-	isImageGenerationModel,
-	isTextLlmModel,
-} from '@octafuse/core/db/model-modalities';
+import { resolveModelKind } from '@octafuse/core/db/model-kind';
 import {
 	DEFAULT_ROUTE_STRATEGY,
 	isRouteStrategyName,
@@ -21,6 +15,7 @@ import {
 	GEMINI_ENDPOINT_CAPABILITIES,
 	MINIMAX_ENDPOINT_CAPABILITIES,
 	VOLCENGINE_ENDPOINT_CAPABILITIES,
+	ELEVENLABS_ENDPOINT_CAPABILITIES,
 	OPENAI_ENDPOINT_CAPABILITIES,
 	listConfiguredCapabilities,
 	parseProviderEndpoints,
@@ -29,6 +24,7 @@ import {
 import {
 	isDashScopeRealtimeAsrModelOperationCompatible,
 	isRouteAdapterCompatible,
+	GEMINI_EMBED_OPERATION,
 	REQUEST_OPERATIONS_BY_PROTOCOL,
 	ROUTE_ADAPTERS,
 } from '@octafuse/core/route-topology';
@@ -37,6 +33,7 @@ import {
 	adaptersForModelKind,
 	getAdapterByOptionKey,
 	getAdapterByPresetIntent,
+	isDashScopeAsyncFileAdapter,
 	listSelectableAdapters,
 	matchAdapterUpstreamModel,
 	type AdapterModelMatch,
@@ -211,7 +208,7 @@ export function protocolBadgeClass(protocol: string): string {
 		return 'bg-orange-50 text-orange-800 ring-orange-200';
 	}
 	if (protocol === 'gemini') {
-		return 'bg-indigo-50 text-indigo-800 ring-indigo-200';
+		return 'bg-gray-50 text-gray-900 ring-gray-200';
 	}
 	return 'bg-amber-50 text-amber-900 ring-amber-200';
 }
@@ -492,6 +489,15 @@ export function factorChipClassForValue(n: number, kind: RouteFactorKind): strin
 	return level === 'veryLow'
 		? `${FACTOR_CHIP_BASE} bg-emerald-200 text-emerald-950 ring-emerald-400/80`
 		: `${FACTOR_CHIP_BASE} bg-emerald-100 text-emerald-900 ring-emerald-300/90`;
+}
+
+/** Provider factor chip: neutral at ×1; otherwise distinguish active and inactive values. */
+export function providerFactorChipClass(n: number, active: boolean): string {
+	if (!Number.isFinite(n) || n < 0) return `${FACTOR_CHIP_BASE} bg-rose-100 text-rose-950 ring-rose-300/90`;
+	if (n === 1) return `${FACTOR_CHIP_BASE} bg-zinc-100 text-zinc-700 ring-zinc-200/90`;
+	return active
+		? `${FACTOR_CHIP_BASE} bg-violet-100 text-violet-900 ring-violet-300/90`
+		: `${FACTOR_CHIP_BASE} bg-zinc-100 text-zinc-500 ring-zinc-200/90 opacity-80`;
 }
 
 /** Base factors only; schedule windows may change the effective relationship. */
@@ -818,6 +824,31 @@ export function composeCustomParamsJson(
 	return envelope ? JSON.stringify(envelope) : null;
 }
 
+/** Configuration availability only; this is not a live upstream health check. */
+export function isRouteConfigurationAvailable(
+	route: Pick<RouteListRow, 'status'>,
+	provider: Pick<GatewayProvider, 'status'> | undefined,
+): boolean {
+	return route.status === 'active' && provider?.status !== 'disabled';
+}
+
+/** Summarize effective custom fields without exposing header or body values. */
+export function summarizeRouteCustomParams(raw: string | null | undefined) {
+	let parsed: Record<string, unknown> | null = null;
+	try {
+		parsed = JSON.parse(raw ?? 'null') as Record<string, unknown> | null;
+	} catch {
+		// Invalid legacy JSON is ignored by the runtime as well.
+	}
+	const split = splitRouteCustomParams(parsed);
+	return {
+		headers: Object.keys(split.extraHeaders).length > 0,
+		body: Object.keys(split.body).length > 0,
+		forceOverrideHeaders: split.forceOverrideHeaders,
+		forceOverrideBody: split.forceOverrideBody,
+	};
+}
+
 export function routeHasCustomParamsForceOverride(raw: string | null | undefined): boolean {
 	const parsed = parseCustomParamsForm(raw);
 	return parsed.custom_params_force_override_headers || parsed.custom_params_force_override_body;
@@ -939,13 +970,14 @@ export const CAPABILITIES_BY_PROTOCOL: Record<string, readonly ProviderEndpointC
 	dashscope: DASHSCOPE_ENDPOINT_CAPABILITIES,
 	minimax: MINIMAX_ENDPOINT_CAPABILITIES,
 	volcengine: VOLCENGINE_ENDPOINT_CAPABILITIES,
+	elevenlabs: ELEVENLABS_ENDPOINT_CAPABILITIES,
 };
 
+/** 向量专属 public operation：非向量模型的候选需排除。 */
+const EMBEDDING_REQUEST_OPERATIONS: ReadonlySet<string> = new Set(['embeddings', GEMINI_EMBED_OPERATION]);
+
 export function modelKindForModel(model: GatewayModel | undefined): AdapterModelKind {
-	if (model && isImageGenerationModel(model)) return 'image';
-	if (model && isAudioTranscriptionModel(model)) return 'audio.transcription';
-	if (model && isAudioSpeechModel(model)) return 'audio.speech';
-	return 'llm';
+	return model ? resolveModelKind(model) : 'llm';
 }
 
 function sortOperationsForProtocol(protocol: UpstreamProtocol, operations: readonly string[]): string[] {
@@ -970,18 +1002,16 @@ export function requestOperationsForModel(
 	protocol: UpstreamProtocol,
 	providerModelName = '',
 ): readonly string[] {
-	if (
-		model &&
-		(isImageGenerationModel(model) || isAudioTranscriptionModel(model) || isAudioSpeechModel(model) || (isTextLlmModel(model) && protocol === 'openai'))
-	) {
-		const kind = modelKindForModel(model);
+	const kind = modelKindForModel(model);
+	if (model && (kind !== 'llm' || protocol === 'openai')) {
 		const operations = requestOperationsFromRegistry(protocol, kind);
-		if (kind === 'audio.transcription' && protocol === 'dashscope') {
+		if (kind === 'asr' && protocol === 'dashscope') {
 			return filterRealtimeOperations(operations, providerModelName);
 		}
 		return operations;
 	}
-	return REQUEST_OPERATIONS_BY_PROTOCOL[protocol];
+	// 非向量模型：向量入口（OpenAI embeddings / Gemini models.embed）不应出现在候选里。
+	return REQUEST_OPERATIONS_BY_PROTOCOL[protocol].filter((operation) => !EMBEDDING_REQUEST_OPERATIONS.has(operation));
 }
 
 export type DashScopeAsrRoutePreset = 'flash-convert' | 'flash-passthrough' | 'filetrans';
@@ -1064,14 +1094,14 @@ export function upstreamOperationsForProviderModel(
 	const providerOperations = listConfiguredCapabilities(map, protocol);
 	const capabilities = new Set(providerOperations);
 
-	if (model && (isImageGenerationModel(model) || isAudioTranscriptionModel(model) || isAudioSpeechModel(model))) {
-		const kind = modelKindForModel(model);
+	const kind = modelKindForModel(model);
+	if (model && kind !== 'llm') {
 		const listed = sortOperationsForProtocol(protocol, upstreamOperationsFromRegistry(protocol, kind));
 		const operations = listed.filter((operation) => {
 			const required = requiredCapabilitiesForUpstreamOperation(protocol, operation);
 			return required.every((capability) => capabilities.has(capability as ProviderEndpointCapability));
 		});
-		if (kind === 'audio.transcription') {
+		if (kind === 'asr') {
 			return filterRealtimeOperations(operations, providerModelName);
 		}
 		return operations;
@@ -1131,6 +1161,7 @@ export function listAdapterOptionsForModel(
 export function resolveAdapterOptionKey(
 	formData: Pick<RouteFormData, 'adapter' | 'request_protocol' | 'request_operation' | 'upstream_protocol' | 'upstream_operation'>,
 	modelKind?: AdapterModelKind,
+	providerModelName = '',
 ): string | null {
 	const matches = listSelectableAdapters().filter(
 		(descriptor) =>
@@ -1140,6 +1171,11 @@ export function resolveAdapterOptionKey(
 			descriptor.upstream.protocol === formData.upstream_protocol &&
 			descriptor.upstream.operations.includes(formData.upstream_operation),
 	);
+	const named = providerModelName.trim();
+	if (named) {
+		const matched = matches.find((descriptor) => matchAdapterUpstreamModel(descriptor, named) === 'match');
+		if (matched) return matched.optionKey;
+	}
 	const preferred = modelKind ? matches.find((descriptor) => descriptor.modelKind === modelKind) : undefined;
 	return preferred?.optionKey ?? matches[0]?.optionKey ?? null;
 }
@@ -1165,7 +1201,7 @@ export function alignRouteFormAdapter(
 		provider,
 		formData.provider_model_name,
 	);
-	const currentKey = resolveAdapterOptionKey(formData, modelKindForModel(model));
+	const currentKey = resolveAdapterOptionKey(formData, modelKindForModel(model), formData.provider_model_name);
 	const current = options.find((option) => option.descriptor.optionKey === currentKey);
 	const providerModelNamed = formData.provider_model_name.trim().length > 0;
 	const currentFits =
@@ -1207,7 +1243,7 @@ export function buildOpenAiAdapterCallSample(
 	const model = JSON.stringify(modelId);
 	const extra = descriptor.extraBodyExample ? formatPythonLiteral(descriptor.extraBodyExample) : null;
 	const extraLine = extra ? `,\n    extra_body=${extra}` : '';
-	if (descriptor.id === 'dashscope-asr-file-async') {
+	if (isDashScopeAsyncFileAdapter(descriptor.id)) {
 		return `import os
 import httpx
 
@@ -1365,9 +1401,7 @@ export function modelMatchesKindFilter(meta: GatewayModel | undefined, filterKin
 	if (!meta) {
 		return filterKind === 'llm';
 	}
-	if (filterKind === 'image') return isImageGenerationModel(meta);
-	if (filterKind === 'audio') return isAudioModel(meta);
-	return isTextLlmModel(meta);
+	return resolveModelKind(meta) === filterKind;
 }
 
 /** Normalize API tags (string[] or JSON string) for route card display. */
@@ -1648,12 +1682,15 @@ export function buildActiveFilterSummary(params: {
 
 export function createInitialRouteForm(models: GatewayModel[], presetModelId?: string): RouteFormData {
 	const presetModel = presetModelId ? models.find((model) => model.id === presetModelId) : undefined;
+	const presetKind = presetModel ? resolveModelKind(presetModel) : 'llm';
 	const defaultOperation =
-		presetModel && isImageGenerationModel(presetModel)
+		presetKind === 'embedding'
+			? 'embeddings'
+			: presetKind === 'image'
 			? 'images.generations'
-			: presetModel && isAudioTranscriptionModel(presetModel)
+			: presetKind === 'asr'
 			? 'audio.transcriptions'
-			: presetModel && isAudioSpeechModel(presetModel)
+			: presetKind === 'tts'
 			? 'audio.speech'
 			: 'chat';
 	return {

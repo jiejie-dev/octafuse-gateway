@@ -4,17 +4,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { useTranslations, useLocale } from 'next-intl';
 import { flushSync } from 'react-dom';
-import { isAudioRouteModel, validateAudioTranscriptionFile } from '@/lib/audio-transcriptions';
-import { isAudioTranscriptionModel } from '@octafuse/core/db/model-modalities';
+import { validateAudioTranscriptionFile } from '@/lib/audio-transcriptions';
+import { isDashScopeAsyncFileAdapter } from '@octafuse/core/adapters/registry';
+import { resolveModelKind } from '@octafuse/core/db/model-kind';
+import { emptyModelKindCounts } from '@/lib/invoke-kind';
 import {
 	imageRequestMetaFromBody,
-	isImageRouteModel,
 	parseImagesGenerationsResponse,
 	readFileAsDataUrl,
 	validateEditImageFiles,
 	type ImageOperation,
 	type ImagePreviewItem,
 } from '@/lib/image-generations';
+import { joinEmbeddingUsageHint } from '@/lib/embeddings';
 import { inferPlaygroundParseMode, type PlaygroundProtocol } from '@/lib/playground/merge-assistant-text';
 import { describePlaygroundUpstreamUrl } from '@/lib/playground/preview-upstream-url';
 import { observePlaygroundResponse } from '@/lib/playground/response-observations';
@@ -29,8 +31,17 @@ import {
 	defaultAudioInputModeForDashScopeOperation,
 	isDashScopeRealtimeOperation,
 	openDashScopeRealtimeClient,
-	stopDashScopeRealtimeClient,
 } from '@/lib/dashscope-realtime-client';
+import {
+	defaultAudioInputModeForElevenLabsOperation,
+	elevenLabsRealtimeAudioBlob,
+	elevenLabsRealtimeOutputFormat,
+	extractElevenLabsRealtimeTranscript,
+	isElevenLabsRealtimeOperation,
+	openElevenLabsRealtimeClient,
+	prepareElevenLabsRealtimeRequest,
+	stopRealtimeClient,
+} from '@/lib/elevenlabs-realtime-client';
 import { miniMaxSpeechObjectUrl } from '@/lib/minimax-speech-preview';
 import { readApiJson } from '@/lib/api-json';
 import type { AdminModelRow } from '@/lib/services/admin/types';
@@ -39,6 +50,7 @@ import { DEFAULT_KIND_FILTER, type ModelKindFilter } from '../models/types';
 import {
 	BODY_TEMPLATES,
 	decodeWireRequestBodyHeader,
+	defaultImageOperationForRoute,
 	isPlaygroundBodyDirty,
 	playgroundLlmSampleBody,
 	playgroundModelHintFromRoute,
@@ -128,21 +140,15 @@ export function usePlaygroundPageState() {
 		: BODY_TEMPLATES.openai;
 	bodyDirtyRef.current = isPlaygroundBodyDirty(bodyText, templateBody);
 
-	const selectedIsImage = useMemo(() => {
-		if (!selected) return false;
+	const selectedModelKind = useMemo(() => {
+		if (!selected) return null;
 		const m = modelsById.get(selected.model_id);
-		return m ? isImageRouteModel(m) : false;
+		return m ? resolveModelKind(m) : 'llm';
 	}, [selected, modelsById]);
-
-	const selectedIsAudio = useMemo(() => {
-		if (!selected) return false;
-		const m = modelsById.get(selected.model_id);
-		return m ? isAudioRouteModel(m) : false;
-	}, [selected, modelsById]);
-	const selectedIsAudioTranscription = useMemo(
-		() => (selected ? isAudioTranscriptionModel(modelsById.get(selected.model_id) ?? {}) : false),
-		[selected, modelsById],
-	);
+	const selectedIsImage = selectedModelKind === 'image';
+	const selectedIsEmbedding = selectedModelKind === 'embedding';
+	const selectedIsAudio = selectedModelKind === 'asr' || selectedModelKind === 'tts';
+	const selectedIsAudioTranscription = selectedModelKind === 'asr';
 	const selectedDashScopeRealtimeOperation =
 		selectedIsAudio &&
 		selected?.upstream_protocol === 'dashscope' &&
@@ -151,6 +157,13 @@ export function usePlaygroundPageState() {
 					| 'audio.transcriptions.realtime.inference'
 					| 'audio.transcriptions.realtime.session'
 					| 'audio.speech.realtime.inference')
+			: null;
+
+	const selectedElevenLabsRealtimeOperation =
+		selectedIsAudio &&
+		selected?.upstream_protocol === 'elevenlabs' &&
+		isElevenLabsRealtimeOperation(selected?.upstream_operation)
+			? selected.upstream_operation
 			: null;
 
 	const selectedImageUpstreamProtocol = normalizeProtocol(selected?.upstream_protocol ?? 'openai');
@@ -167,14 +180,18 @@ export function usePlaygroundPageState() {
 		selectedIsAudio &&
 		selectedAudioUpstreamProtocol !== 'openai' &&
 		selectedAudioUpstreamProtocol !== 'dashscope' &&
-		selectedAudioUpstreamProtocol !== 'minimax';
+		selectedAudioUpstreamProtocol !== 'minimax' &&
+		selectedAudioUpstreamProtocol !== 'elevenlabs';
 	const selectedAudioUsesDashScope = selectedIsAudio && selectedAudioUpstreamProtocol === 'dashscope';
 	const selectedUsesDashScopeRealtime = selectedDashScopeRealtimeOperation != null;
+	const selectedUsesElevenLabsRealtime = selectedElevenLabsRealtimeOperation != null;
+	const selectedUsesRealtime = selectedUsesDashScopeRealtime || selectedUsesElevenLabsRealtime;
 	const selectedCanUseMicrophone =
-		selectedDashScopeRealtimeOperation?.startsWith('audio.transcriptions.realtime.') ?? false;
+		(selectedDashScopeRealtimeOperation?.startsWith('audio.transcriptions.realtime.') ?? false) ||
+		selectedElevenLabsRealtimeOperation === 'audio.transcriptions.realtime';
 	const selectedNeedsAudioFile =
 		selectedIsAudioTranscription &&
-		selected?.adapter !== 'dashscope-asr-file-async' &&
+		!isDashScopeAsyncFileAdapter(selected?.adapter ?? '') &&
 		!(
 			selected?.adapter === 'passthrough' &&
 			selected?.upstream_operation === 'audio.transcriptions.multimodal'
@@ -189,12 +206,11 @@ export function usePlaygroundPageState() {
 			upstreamProtocol: selected.upstream_protocol,
 			upstreamOperation: selected.upstream_operation,
 			providerModelName: selected.provider_model_name,
-			isImageModel: selectedIsImage && !selectedIsAudio,
-			imageOperation: selectedIsImage && !selectedIsAudio ? imageOperation : undefined,
-			isAudioModel: selectedIsAudio,
+			modelKind: selectedModelKind ?? 'llm',
+			imageOperation: selectedIsImage ? imageOperation : undefined,
 			geminiAction,
 		});
-	}, [selected, providersById, selectedIsImage, selectedIsAudio, imageOperation, geminiAction]);
+	}, [selected, providersById, selectedModelKind, selectedIsImage, imageOperation, geminiAction]);
 	const previewUpstreamUrl = previewUpstream.url;
 
 	const requestFingerprint = JSON.stringify([selectedId, bodyText, geminiAction, imageOperation]);
@@ -215,7 +231,7 @@ export function usePlaygroundPageState() {
 	);
 
 	const observationTags = useMemo(() => {
-		if (selectedIsImage || selectedIsAudio) return [];
+		if (selectedIsImage || selectedIsAudio || selectedIsEmbedding) return [];
 		return observePlaygroundResponse({
 			raw: responseText,
 			protocol: responseProtocol,
@@ -225,6 +241,7 @@ export function usePlaygroundPageState() {
 	}, [
 		selectedIsImage,
 		selectedIsAudio,
+		selectedIsEmbedding,
 		responseText,
 		responseProtocol,
 		responseMeta?.contentType,
@@ -234,10 +251,16 @@ export function usePlaygroundPageState() {
 
 	const { mergedReasoningDisplay, mergedBodyDisplay } = useMemo(() => {
 		const hasRaw = responseText.trim().length > 0;
-		if (selectedUsesDashScopeRealtime) {
+		if (selectedUsesRealtime) {
+			// ElevenLabs 实时转写：直接展示还原后的转写文本（已提交句子 + 未提交 partial）。
+			const transcript =
+				selectedElevenLabsRealtimeOperation === 'audio.transcriptions.realtime'
+					? extractElevenLabsRealtimeTranscript(responseText)
+					: '';
 			return {
 				mergedReasoningDisplay: '',
 				mergedBodyDisplay:
+					transcript ||
 					mergedAssistantParts.body ||
 					responseText.trim() ||
 					(sending ? t('realtimeWaitingTaskStarted') : ''),
@@ -255,10 +278,17 @@ export function usePlaygroundPageState() {
 			mergedReasoningDisplay: reasoningDisplay,
 			mergedBodyDisplay: bodyDisplay,
 		};
-	}, [mergedAssistantParts, responseText, sending, selectedUsesDashScopeRealtime, t]);
+	}, [
+		mergedAssistantParts,
+		responseText,
+		sending,
+		selectedUsesRealtime,
+		selectedElevenLabsRealtimeOperation,
+		t,
+	]);
 
 	const kindCounts = useMemo(() => {
-		const counts = { llm: 0, image: 0, audio: 0 };
+		const counts = emptyModelKindCounts();
 		const seen = new Set<string>();
 		for (const r of routes) {
 			if (seen.has(r.model_id)) continue;
@@ -445,14 +475,26 @@ export function usePlaygroundPageState() {
 	}, [initialRouteId, initialMode, routes, modelsById]);
 
 	useEffect(() => {
+		setImagePreviews([]);
+		setResponseMeta(null);
+		setLastSentWireBody(null);
+		setLastSentWireHeaders(null);
+		setLastSentInputSnapshot(null);
+		setResponseText('');
+		setUsageHint(null);
+		setAudioPreviewUrl(null);
 		const r = routes.find((x) => x.id === selectedId);
 		if (!r) return;
-		const nextTemplate = templateForRoute(r, modelsById.get(r.model_id), 'generations');
-		setImageOperation('generations');
+		const nextImageOperation = defaultImageOperationForRoute(r);
+		const nextTemplate = templateForRoute(r, modelsById.get(r.model_id), nextImageOperation);
+		setImageOperation(nextImageOperation);
 		setEditFiles([]);
 		setAudioFile(null);
-		setAudioInputMode(defaultAudioInputModeForDashScopeOperation(r.upstream_operation));
-		setAudioPreviewUrl(null);
+		setAudioInputMode(
+			r.upstream_protocol === 'elevenlabs'
+				? defaultAudioInputModeForElevenLabsOperation(r.upstream_operation)
+				: defaultAudioInputModeForDashScopeOperation(r.upstream_operation),
+		);
 		realtimeAudioChunksRef.current = [];
 		if (!bodyDirtyRef.current) {
 			setBodyTextState(nextTemplate);
@@ -462,13 +504,7 @@ export function usePlaygroundPageState() {
 		}
 		setTemplateBody(nextTemplate);
 		setBodyError(null);
-		setImagePreviews([]);
-		setResponseMeta(null);
-		setLastSentWireBody(null);
-		setLastSentWireHeaders(null);
-		setLastSentInputSnapshot(null);
-		setResponseText('');
-		setUsageHint(null);
+
 	}, [selectedId, routes, modelsById]);
 
 	useEffect(() => {
@@ -508,7 +544,7 @@ export function usePlaygroundPageState() {
 		setInterrupted(true);
 		abortRef.current?.abort();
 		if (realtimeRef.current) {
-			stopDashScopeRealtimeClient(realtimeRef.current);
+			stopRealtimeClient(realtimeRef.current);
 			realtimeRef.current = null;
 		}
 		if (!abortRef.current) setSending(false);
@@ -558,13 +594,15 @@ export function usePlaygroundPageState() {
 		}
 
 		const proto = normalizeProtocol(selected.upstream_protocol);
-		const isRealtime = selectedDashScopeRealtimeOperation != null;
+		const realtimeOperation = selectedDashScopeRealtimeOperation ?? selectedElevenLabsRealtimeOperation;
+		const isRealtime = realtimeOperation != null;
 		const useAudio =
 			selectedIsAudio &&
 			!isRealtime &&
 			(selectedAudioUpstreamProtocol === 'openai' ||
 				selectedAudioUpstreamProtocol === 'dashscope' ||
-				selectedAudioUpstreamProtocol === 'minimax');
+				selectedAudioUpstreamProtocol === 'minimax' ||
+				selectedAudioUpstreamProtocol === 'elevenlabs');
 		const useImages =
 			selectedIsImage &&
 			!selectedIsAudio &&
@@ -576,7 +614,7 @@ export function usePlaygroundPageState() {
 			: undefined;
 
 		if (isRealtime) {
-			if (selectedDashScopeRealtimeOperation.startsWith('audio.transcriptions') && selectedNeedsAudioFile) {
+			if (realtimeOperation.startsWith('audio.transcriptions') && selectedNeedsAudioFile) {
 				const validated = validateAudioTranscriptionFile(audioFile);
 				if (!validated.ok) {
 					setBodyError(validated.error);
@@ -618,7 +656,7 @@ export function usePlaygroundPageState() {
 
 		abortRef.current?.abort();
 		if (realtimeRef.current) {
-			stopDashScopeRealtimeClient(realtimeRef.current);
+			stopRealtimeClient(realtimeRef.current);
 			realtimeRef.current = null;
 		}
 
@@ -637,7 +675,88 @@ export function usePlaygroundPageState() {
 		setResponseTab('merged');
 
 		setResponseProtocol(proto);
-		if (isRealtime) {
+		if (selectedElevenLabsRealtimeOperation != null) {
+			const startedAt = performance.now();
+			const waitingText = t('realtimeWaitingElevenLabs');
+			try {
+				const prepared = prepareElevenLabsRealtimeRequest(selectedElevenLabsRealtimeOperation, bodyObj);
+				const realtimeUrl = `${window.location.origin}/api/admin/playground/realtime?${new URLSearchParams({
+					routeId: selected.id,
+					operation: selectedElevenLabsRealtimeOperation,
+					...(prepared.voiceId ? { voice_id: prepared.voiceId } : {}),
+					...prepared.query,
+				}).toString()}`;
+				const outputFormat = elevenLabsRealtimeOutputFormat(prepared);
+				// 上游 model_id 由路由的供应商模型名决定，这里展示将要发送的 query 与帧。
+				const realtimePreview = previewPlaygroundMergedBody({
+					bodyText: JSON.stringify(bodyObj),
+					customParams: selected.custom_params,
+					upstreamProtocol: selected.upstream_protocol,
+					upstreamOperation: selected.upstream_operation,
+					providerModelName: selected.provider_model_name,
+				});
+				setLastSentWireBody(realtimePreview.status === 'preview' ? realtimePreview.json : JSON.stringify(bodyObj, null, 2));
+				setLastSentInputSnapshot(requestFingerprint);
+				setResponseText(waitingText);
+				const socket = openElevenLabsRealtimeClient({
+					url: realtimeUrl,
+					operation: selectedElevenLabsRealtimeOperation,
+					body: bodyObj,
+					audioInput: selectedCanUseMicrophone ? audioInputMode : 'file',
+					audioFile: selectedNeedsAudioFile ? audioFile : undefined,
+					onOpen: () => {
+						setResponseMeta({
+							status: 101,
+							latencyMs: String(Math.round(performance.now() - startedAt)),
+							upstreamUrl: previewUpstreamUrl,
+							contentType: 'application/x-ndjson',
+						});
+						setResponseText(waitingText);
+					},
+					onMessage: (message) =>
+						setResponseText((previous) =>
+							!previous || previous === waitingText ? message : `${previous}\n${message}`,
+						),
+					onAudioChunk: (chunk) => {
+						realtimeAudioChunksRef.current.push(chunk);
+					},
+					onError: (error) =>
+						setBodyError(error instanceof Error ? error.message : t('realtimeTransportError')),
+					onClose: (event) => {
+						if (!selectedIsAudioTranscription && realtimeAudioChunksRef.current.length > 0) {
+							const blob = elevenLabsRealtimeAudioBlob(realtimeAudioChunksRef.current, outputFormat);
+							setAudioPreviewUrl(URL.createObjectURL(blob));
+							realtimeAudioChunksRef.current = [];
+						}
+						setSending(false);
+						realtimeRef.current = null;
+						setResponseMeta(
+							(previous) =>
+								previous ?? {
+									status: 101,
+									latencyMs: String(Math.round(performance.now() - startedAt)),
+									upstreamUrl: previewUpstreamUrl,
+									contentType: 'application/x-ndjson',
+								},
+						);
+						if (event.code !== 1000 || event.reason) {
+							setBodyError(
+								t('realtimeClosed', {
+									code: String(event.code),
+									reason: event.reason ? `: ${event.reason}` : '',
+								}),
+							);
+						}
+					},
+				});
+				realtimeRef.current = socket;
+			} catch (error) {
+				setSending(false);
+				setBodyError(error instanceof Error ? error.message : tCommon('requestFailed'));
+			}
+			return;
+		}
+		if (selectedDashScopeRealtimeOperation != null) {
 			const realtimeUrl = `${window.location.origin}/api/admin/playground/realtime?${new URLSearchParams({
 				routeId: selected.id,
 				operation: selectedDashScopeRealtimeOperation,
@@ -648,6 +767,7 @@ export function usePlaygroundPageState() {
 				bodyText: JSON.stringify(bodyObj),
 				customParams: selected.custom_params,
 				upstreamProtocol: selected.upstream_protocol,
+				upstreamOperation: selected.upstream_operation,
 				providerModelName: selected.provider_model_name,
 			});
 			setLastSentWireBody(
@@ -800,6 +920,8 @@ export function usePlaygroundPageState() {
 					);
 					setImagePreviews(parsedImg.images);
 					setUsageHint(parsedImg.usageHint);
+				} else if (selectedIsEmbedding) {
+					setUsageHint(joinEmbeddingUsageHint(JSON.stringify(j), proto));
 				} else {
 					const summary = tryParseUsageSummary(JSON.stringify(j), proto);
 					setUsageHint(summary);
@@ -831,6 +953,8 @@ export function usePlaygroundPageState() {
 				const parsedImg = parseImagesGenerationsResponse(text, imageRequestMetaFromBody(bodyObj));
 				setImagePreviews(parsedImg.images);
 				setUsageHint(parsedImg.usageHint);
+			} else if (selectedIsEmbedding && res.ok) {
+				setUsageHint(joinEmbeddingUsageHint(text, proto));
 			} else {
 				let summary: string | null = null;
 				try {
@@ -888,6 +1012,7 @@ export function usePlaygroundPageState() {
 		setBodyText,
 		bodyDirtyHint,
 		applyLlmSample,
+		applyCurrentTemplate,
 		applyLlmBody: (body: string) => {
 			setBodyTextState(body);
 			setTemplateBody(body);
@@ -918,7 +1043,7 @@ export function usePlaygroundPageState() {
 		responseTab,
 		setResponseTab,
 		usageHint:
-			selectedIsImage || selectedIsAudio
+			selectedIsImage || selectedIsAudio || selectedIsEmbedding
 				? usageHint
 				: tryParseUsageSummary(
 						JSON.stringify({
@@ -935,12 +1060,15 @@ export function usePlaygroundPageState() {
 		requestTargetMissing: requestTargetUrl ? null : previewUpstream.target,
 		selectedIsImage,
 		selectedIsAudio,
+		selectedIsEmbedding,
 		selectedIsAudioTranscription,
 		imageSendBlocked,
 		selectedImageUsesDashScope,
 		audioSendBlocked,
 		selectedAudioUsesDashScope,
 		selectedUsesDashScopeRealtime,
+		selectedUsesElevenLabsRealtime,
+		selectedUsesRealtime,
 		selectedCanUseMicrophone,
 		selectedNeedsAudioFile,
 		selectedDashScopeRealtimeOperation,

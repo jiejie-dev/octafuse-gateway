@@ -12,18 +12,28 @@ import {
 import type { RouteResult } from '../model-router';
 import type { UsageFromStream } from '../proxy';
 import { buildRouteRequestBody } from '../route-default-params';
+import {
+  isInvalidThoughtSignatureErrorBody,
+  sanitizeGeminiThoughtSignatures,
+  type SanitizedGeminiSignatures,
+} from './gemini-thought-signature';
+import { sanitizeRewrappedHeaders } from './response-headers';
 import { extractUpstreamRequestId, normalizeUpstreamId } from './upstream-request-id';
 import type { RequestTimingAttempt, RequestTimingCollector } from '../request-timing';
 import {
   peekResponseFirstEvent,
   type FirstEventTimeoutOptions,
 } from '../stream-first-event-timeout';
+import { fetchUntilHeaders, type UpstreamHeadersTimeoutOptions } from './upstream-fetch-timeout';
 import {
   applyStreamIdleTimeout,
   createStreamIdleClock,
   readWithIdleTimeout,
+  streamIdleTimeoutErrorFrame,
   type StreamIdleClockOptions,
 } from './stream-idle-timeout';
+
+const idleFrameEncoder = new TextEncoder();
 
 const EMPTY_USAGE_LOCAL: UsageFromStream = {
   input_tokens: 0,
@@ -227,6 +237,16 @@ async function pumpWithUsageTracking(
         applyStreamIdleTimeout(usage);
         console.log('[Gateway Proxy] gemini stream idle timeout, resolving with partial usage');
         await reader.cancel();
+        // 干净 EOF 会被部分 SDK 当成正常结束；写协议原生终止错误帧让下游可见失败。
+        // 透传无行缓冲：若上游恰好停在行中间，下游会解析失败，同样表现为报错（概率极低，不特殊处理）。
+        if (!clientDisconnected) {
+          try {
+            await writer.write(idleFrameEncoder.encode(streamIdleTimeoutErrorFrame('gemini')));
+          } catch {
+            clientDisconnected = true;
+            usage.cancelled = true;
+          }
+        }
         break;
       }
       const { done, value } = chunk;
@@ -323,7 +343,7 @@ async function nonStreamResponseWithUsage(
       response: new Response(text, {
         status: response.status,
         statusText: response.statusText,
-        headers: response.headers,
+        headers: sanitizeRewrappedHeaders(response.headers),
       }),
       usagePromise: Promise.resolve(usage),
     };
@@ -334,6 +354,25 @@ async function nonStreamResponseWithUsage(
       usagePromise: Promise.resolve(EMPTY_USAGE_LOCAL),
     };
   }
+}
+
+/**
+ * 上游 400 且 body 表示 `Invalid thought signature` 时，返回清洗后的重试请求体；否则 `null`。
+ * 用 `clone()` 读 body，不消耗原响应，不满足条件时原响应原样返回给调用方。
+ */
+async function buildInvalidThoughtSignatureRetry(
+  response: Response,
+  requestBody: unknown
+): Promise<SanitizedGeminiSignatures | null> {
+  if (typeof requestBody !== 'object' || requestBody === null || Array.isArray(requestBody)) return null;
+  let text: string;
+  try {
+    text = await response.clone().text();
+  } catch {
+    return null;
+  }
+  if (!isInvalidThoughtSignatureErrorBody(text)) return null;
+  return sanitizeGeminiThoughtSignatures(requestBody as Record<string, unknown>);
 }
 
 /**
@@ -350,7 +389,7 @@ export async function dispatchGeminiRoute(
   requestSignal?: AbortSignal,
   timing?: RequestTimingCollector | null,
   attempt?: RequestTimingAttempt,
-  options?: FirstEventTimeoutOptions & StreamIdleClockOptions
+  options?: FirstEventTimeoutOptions & StreamIdleClockOptions & UpstreamHeadersTimeoutOptions
 ): Promise<{ response: Response; usagePromise: Promise<UsageFromStream>; upstreamRequestId: string | null }> {
   const resolvedUrl = resolveUpstreamEndpoint(
     'gemini',
@@ -376,11 +415,33 @@ export async function dispatchGeminiRoute(
   });
 
   const requestBody = buildRouteRequestBody(route, body);
-  const response = await fetch(url.toString(), {
-    method: 'POST',
-    headers: applyRouteExtraHeaders(headers, route.customParams),
-    body: JSON.stringify(requestBody),
-  });
+  const fetchHeaders = applyRouteExtraHeaders(headers, route.customParams);
+  const headersTimeoutMs = action === 'streamGenerateContent' ? options?.headersTimeoutMs : undefined;
+  const send = (payload: unknown): Promise<Response> =>
+    fetchUntilHeaders(
+      url.toString(),
+      {
+        method: 'POST',
+        headers: fetchHeaders,
+        body: JSON.stringify(payload),
+      },
+      headersTimeoutMs
+    );
+
+  let response = await send(requestBody);
+  if (response.status === 400) {
+    // 会话历史里混有别家上游签发的 thought signature 时，Vertex 会拒绝；400 不触发 failover，
+    // 客户端重试也只会带同一份历史。此处对同一上游用清洗后的历史重试一次。
+    const retryPayload = await buildInvalidThoughtSignatureRetry(response, requestBody);
+    if (retryPayload) {
+      console.log('[Gateway Proxy] gemini invalid thought signature, retrying with sanitized signatures', {
+        providerId: route.providerId,
+        replaced: retryPayload.replaced,
+        removed: retryPayload.removed,
+      });
+      response = await send(retryPayload.body);
+    }
+  }
   timing?.markAttemptHeaders(attempt, response.status);
   const upstreamRequestId = extractUpstreamRequestId(response.headers);
 

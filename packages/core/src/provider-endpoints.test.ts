@@ -317,7 +317,7 @@ describe('listConfiguredCapabilities', () => {
 				{ openai: { base: 'https://api.openai.com/v1' } },
 				'openai'
 			),
-			['chat', 'responses', 'images.generations', 'images.edits', 'audio.transcriptions', 'audio.speech']
+			['chat', 'responses', 'images.generations', 'images.edits', 'audio.transcriptions', 'audio.speech', 'embeddings']
 		);
 	});
 
@@ -346,7 +346,7 @@ describe('listConfiguredCapabilities', () => {
 				},
 				'openai'
 			),
-			['chat', 'responses', 'images.generations', 'images.edits', 'audio.transcriptions', 'audio.speech']
+			['chat', 'responses', 'images.generations', 'images.edits', 'audio.transcriptions', 'audio.speech', 'embeddings']
 		);
 	});
 
@@ -391,6 +391,88 @@ describe('listConfiguredCapabilities', () => {
 			'audio.speech',
 			'images.generations',
 		]);
+	});
+
+	it('derives ElevenLabs endpoints from the API base and fills voice_id', () => {
+		const endpoints = { elevenlabs: { base: 'https://api.elevenlabs.io/v1' } };
+		assert.equal(
+			resolveUpstreamEndpoint('elevenlabs', 'audio.transcriptions', endpoints),
+			'https://api.elevenlabs.io/v1/speech-to-text'
+		);
+		assert.equal(
+			resolveUpstreamEndpoint('elevenlabs', 'audio.speech', endpoints, { voiceId: 'abc 1' }),
+			'https://api.elevenlabs.io/v1/text-to-speech/abc%201'
+		);
+		assert.throws(() => resolveUpstreamEndpoint('elevenlabs', 'audio.speech', endpoints));
+		assert.deepEqual(listConfiguredCapabilities(endpoints, 'elevenlabs'), [
+			'audio.transcriptions',
+			'audio.transcriptions.realtime',
+			'audio.speech',
+			'audio.speech.realtime',
+		]);
+	});
+
+	it('derives ElevenLabs WebSocket endpoints from the API base', () => {
+		const endpoints = { elevenlabs: { base: 'https://api.elevenlabs.io/v1' } };
+		assert.equal(
+			resolveUpstreamEndpoint('elevenlabs', 'audio.transcriptions.realtime', endpoints),
+			'wss://api.elevenlabs.io/v1/speech-to-text/realtime'
+		);
+		assert.equal(
+			resolveUpstreamEndpoint('elevenlabs', 'audio.speech.realtime', endpoints, { voiceId: 'abc 1' }),
+			'wss://api.elevenlabs.io/v1/text-to-speech/abc%201/stream-input'
+		);
+		assert.throws(() => resolveUpstreamEndpoint('elevenlabs', 'audio.speech.realtime', endpoints));
+	});
+
+	it('validates explicit ElevenLabs realtime templates', () => {
+		assert.throws(() =>
+			validateAndNormalizeProviderEndpoints({
+				elevenlabs: {
+					endpoints: {
+						'audio.speech.realtime': 'wss://api.elevenlabs.io/v1/text-to-speech/x/stream-input',
+					},
+				},
+			})
+		);
+		assert.throws(() =>
+			validateAndNormalizeProviderEndpoints({
+				elevenlabs: {
+					endpoints: { 'audio.transcriptions.realtime': 'https://api.elevenlabs.io/v1/speech-to-text/realtime' },
+				},
+			})
+		);
+		const ok = validateAndNormalizeProviderEndpoints({
+			elevenlabs: {
+				endpoints: {
+					'audio.speech.realtime': 'wss://api.eu.residency.elevenlabs.io/v1/text-to-speech/{voice_id}/stream-input',
+					'audio.transcriptions.realtime': 'wss://api.eu.residency.elevenlabs.io/v1/speech-to-text/realtime',
+				},
+			},
+		});
+		assert.equal(
+			resolveUpstreamEndpoint('elevenlabs', 'audio.speech.realtime', ok, { voiceId: 'v1' }),
+			'wss://api.eu.residency.elevenlabs.io/v1/text-to-speech/v1/stream-input'
+		);
+	});
+
+	it('requires {voice_id} in an explicit ElevenLabs speech template', () => {
+		assert.throws(() =>
+			validateAndNormalizeProviderEndpoints({
+				elevenlabs: { endpoints: { 'audio.speech': 'https://api.eu.residency.elevenlabs.io/v1/text-to-speech' } },
+			})
+		);
+		const ok = validateAndNormalizeProviderEndpoints({
+			elevenlabs: {
+				endpoints: {
+					'audio.speech': 'https://api.eu.residency.elevenlabs.io/v1/text-to-speech/{voice_id}',
+				},
+			},
+		});
+		assert.equal(
+			resolveUpstreamEndpoint('elevenlabs', 'audio.speech', ok, { voiceId: 'v1' }),
+			'https://api.eu.residency.elevenlabs.io/v1/text-to-speech/v1'
+		);
 	});
 
 	it('derives Volcengine images/generations from the Ark API base', () => {
@@ -450,6 +532,79 @@ describe('listConfiguredCapabilities', () => {
 				'audio.voices',
 				'images.generations.multimodal',
 			]
+		);
+	});
+});
+
+describe('embeddings capabilities', () => {
+	it('derives OpenAI embeddings URL from base and honors overrides', () => {
+		assert.equal(
+			resolveUpstreamEndpoint('openai', 'embeddings', { openai: { base: 'https://api.openai.com/v1' } }),
+			'https://api.openai.com/v1/embeddings',
+		);
+		assert.equal(
+			resolveUpstreamEndpoint('openai', 'embeddings', {
+				openai: { endpoints: { embeddings: 'https://x.example/emb' } },
+			}),
+			'https://x.example/emb',
+		);
+		assert.ok(
+			listConfiguredCapabilities({ openai: { base: 'https://api.openai.com/v1' } }, 'openai').includes('embeddings'),
+		);
+	});
+
+	it('derives Gemini embed URL per action and rejects missing action', () => {
+		const map = { gemini: { base: 'https://generativelanguage.googleapis.com/v1beta/models' } };
+		assert.equal(
+			resolveUpstreamEndpoint('gemini', 'models.embed', map, {
+				model: 'gemini-embedding-001',
+				action: 'embedContent',
+			}),
+			'https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent',
+		);
+		assert.equal(
+			resolveUpstreamEndpoint('gemini', 'models.embed', map, {
+				model: 'gemini-embedding-001',
+				action: 'batchEmbedContents',
+			}),
+			'https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents',
+		);
+		assert.throws(
+			() => resolveUpstreamEndpoint('gemini', 'models.embed', map, { model: 'm' }),
+			/requires action/,
+		);
+		assert.equal(
+			resolveUpstreamEndpoint(
+				'gemini',
+				'models.embed',
+				{ gemini: { endpoints: { 'models.embed': 'https://e.example/models/{model}:{action}' } } },
+				{ model: 'm', action: 'embedContent' },
+			),
+			'https://e.example/models/m:embedContent',
+		);
+	});
+
+	it('lists models.embed for base and for template-only gemini config', () => {
+		assert.deepEqual(
+			listConfiguredCapabilities({ gemini: { base: 'https://x.example/v1beta/models' } }, 'gemini'),
+			['models.generate', 'models.embed'],
+		);
+		assert.deepEqual(
+			listConfiguredCapabilities(
+				{ gemini: { endpoints: { 'models.embed': 'https://e.example/{model}:{action}' } } },
+				'gemini',
+			),
+			['models.embed'],
+		);
+	});
+
+	it('validates gemini embed template placeholders', () => {
+		assert.throws(
+			() =>
+				validateAndNormalizeProviderEndpoints({
+					gemini: { endpoints: { 'models.embed': 'https://e.example/{model}:embedContent' } },
+				}),
+			/\{action\}/,
 		);
 	});
 });

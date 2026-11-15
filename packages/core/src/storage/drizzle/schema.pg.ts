@@ -75,7 +75,8 @@ export const providersTable = pgTable(
 		apiKey: text('api_key').notNull().default(''),
 		/** `active` | `disabled` */
 		status: text('status').notNull().default('active'),
-		description: text('description'),
+		/** Operator note. Catalog introductions are resolved from static presets. */
+		note: text('note'),
 		createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull(),
 	},
 	(t) => [uniqueIndex('uk_providers_name_kind').on(t.name, t.kind)]
@@ -89,7 +90,8 @@ export const modelsTable = pgTable('models', {
 	/** Chat completion max output tokens; NULL for image-generation models. */
 	maxTokens: integer('max_tokens').default(8192),
 	pricingProfile: text('pricing_profile'),
-	description: text('description'),
+	/** Operator note. Catalog introductions are resolved from static presets. */
+	note: text('note'),
 	metadata: text('metadata'),
 	inputModalities: text('input_modalities'),
 	outputModalities: text('output_modalities'),
@@ -125,6 +127,7 @@ export const routePoolStickyBindingsTable = pgTable('route_pool_sticky_bindings'
 	expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'string' }).notNull(),
 	createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).notNull(),
+	affinityKey: text('affinity_key'),
 });
 
 export const modelSurfacesTable = pgTable('model_surfaces', {
@@ -162,6 +165,8 @@ export const apiKeyRequestLogsTable = pgTable('api_key_request_logs', {
 	id: text('id').primaryKey(),
 	userId: text('user_id'),
 	apiKeyId: text('api_key_id'),
+	/** 访问令牌调用（OAuth）：此时 api_key_id 为空 */
+	oauthAccessTokenId: text('oauth_access_token_id'),
 	userEmail: text('user_email'),
 	modelId: text('model_id'),
 	providerId: text('provider_id'),

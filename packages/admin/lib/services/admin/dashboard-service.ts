@@ -1,8 +1,19 @@
+import { dashboardOverviewWindow } from './dashboard-window';
+import { DASHBOARD_ACTIVITY_LIMIT } from '@/lib/dashboard-constants';
 /**
  * 管理后台聚合服务：仪表盘 KPI、全局请求日志列表、`system_config` 读写，以及模型/供应商/用户/可靠性分析 API 的数据装配。
  */
-import type { GatewayRepositories } from '@octafuse/core';
+import type { GatewayRepositories, RequestLogSummaryDimension, RequestLogSummaryRow } from '@octafuse/core';
 import { BILLING_CURRENCY_KEY, tryParseGatewaySupportedBillingCurrencyInput } from '@octafuse/core/lib/billing-currency';
+import { MAINTENANCE_MODE_KEY } from '@octafuse/core/lib/maintenance-mode';
+import {
+	MCP_OAUTH_AUTHORIZATION_SERVER_KEY,
+	MCP_OAUTH_CONSENT_URL_KEY,
+	MCP_OAUTH_ISSUER_KEY,
+	normalizeMcpOAuthAuthorizationServer,
+	normalizeMcpOAuthConsentUrl,
+	normalizeMcpOAuthIssuer,
+} from '@octafuse/core/lib/mcp-oauth-system-config';
 import {
 	parseWebSearchActiveInput,
 	parseWebSearchCatalogInput,
@@ -71,6 +82,7 @@ import type {
 	AdminReliabilityAnalyticsOutput,
 	AdminReliabilityModelProviderRow,
 	AdminReliabilityProviderRow,
+	AdminRequestLogSummaryOutput,
 	AdminRequestLogsOutput,
 	AdminStatsOutput,
 	AdminUserAnalyticsRow,
@@ -154,7 +166,167 @@ export async function listAdminGlobalRequestLogsService(
 		startDate: input.start_date,
 		endDate: input.end_date,
 	});
-	return { ...result, page, page_size: pageSize };
+	// 走 OAuth 访问令牌的日志没有 api_key_id；补上授权应用名（令牌已被清理时只剩 id）。
+	const tokenIds = result.logs
+		.map((log) => (log as { oauth_access_token_id?: string | null }).oauth_access_token_id)
+		.filter((id): id is string => typeof id === 'string' && id !== '');
+	let logs = result.logs;
+	if (tokenIds.length > 0) {
+		const names = new Map((await repos.oauthAccessTokens.getNamesByIds(tokenIds)).map((row) => [row.id, row]));
+		logs = result.logs.map((log) => {
+			const id = (log as { oauth_access_token_id?: string | null }).oauth_access_token_id;
+			const hit = id ? names.get(id) : undefined;
+			return hit ? { ...log, oauth_access_token_name: hit.client_name, oauth_access_token_client_id: hit.client_id } : log;
+		});
+	}
+	return { ...result, logs, page, page_size: pageSize };
+}
+
+const ISO_INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function parseIsoInstant(raw: string | undefined, name: string): string {
+	const value = raw?.trim() ?? '';
+	if (!ISO_INSTANT_RE.test(value) || Number.isNaN(Date.parse(value))) {
+		throw badRequest(`${name} must be an ISO 8601 timestamp with timezone, e.g. 2026-10-20T10:00:00.000Z`);
+	}
+	return new Date(value).toISOString();
+}
+
+/** 汇总分组维度的规范顺序；`group_by` 里的书写顺序无关，响应统一按此顺序回显。 */
+const SUMMARY_DIMENSION_ORDER: readonly RequestLogSummaryDimension[] = [
+	'provider',
+	'model',
+	'user',
+	'provider_key',
+	'route_group',
+	'status',
+];
+
+/** 默认模式（不传 `limit`）单次最多返回的分组数；超出直接报错，不静默截断。 */
+export const REQUEST_LOG_SUMMARY_MAX_GROUPS = 1000;
+/** 显式分页（传了 `limit`）时每页最多的分组数。 */
+export const REQUEST_LOG_SUMMARY_MAX_PAGE_SIZE = 5000;
+/** 没有任何筛选条件时允许汇总的最长区间，避免对全表无界聚合。 */
+export const REQUEST_LOG_SUMMARY_UNFILTERED_MAX_DAYS = 31;
+
+/** 逗号分隔的维度列表 → 去重、校验、按规范顺序排列。 */
+function parseSummaryGroupBy(raw: string | undefined): RequestLogSummaryDimension[] {
+	const parts = (raw ?? '').split(',').map((value) => value.trim()).filter((value) => value !== '');
+	if (parts.length === 0) return ['provider'];
+	const allowed = new Set<string>(SUMMARY_DIMENSION_ORDER);
+	for (const part of parts) {
+		if (!allowed.has(part)) {
+			throw badRequest(`group_by must be a comma-separated list of: ${SUMMARY_DIMENSION_ORDER.join(', ')}`);
+		}
+	}
+	if (new Set(parts).size !== parts.length) throw badRequest('group_by must not contain duplicates');
+	return SUMMARY_DIMENSION_ORDER.filter((dimension) => parts.includes(dimension));
+}
+
+function parseNonNegativeInt(raw: string | undefined, name: string): number | undefined {
+	const value = raw?.trim() ?? '';
+	if (value === '') return undefined;
+	if (!/^\d+$/.test(value)) throw badRequest(`${name} must be a non-negative integer`);
+	return Number.parseInt(value, 10);
+}
+
+function zeroSummaryMetrics(): Omit<RequestLogSummaryRow, 'provider_id'> {
+	return {
+		request_count: 0,
+		success_count: 0,
+		error_count: 0,
+		incomplete_count: 0,
+		cancelled_count: 0,
+		input_tokens: 0,
+		output_tokens: 0,
+		cache_read_tokens: 0,
+		cache_write_tokens: 0,
+		reasoning_tokens: 0,
+		total_tokens: 0,
+		standard_cost: '0.000000',
+		metered_cost: '0.000000',
+		charged_cost: '0.000000',
+		charged_wallet_cost: '0.000000',
+		error_metered_cost: '0.000000',
+		error_charged_cost: '0.000000',
+	};
+}
+
+/**
+ * 请求日志汇总（门户对账、成本监控等精确核对场景）。
+ * 区间为半开 `[start, end)`，精度到毫秒；所有状态的日志都计入，与明细分页口径一致。
+ * 金额为 6 位小数十进制字符串。没有任何筛选条件时区间不得超过 31 天。
+ * 仅在 `group_by=provider`、传了 `provider_ids` 且未显式分页时，请求的每个 Provider 都有一行，没有日志的记 0。
+ * 分页：不传 `limit` 时一次返回全部分组，超过 1000 组报错；传 `limit`（≤5000）后按分组键排序分页，
+ * 用 `has_more` 判断是否还有下一页，`offset` 必须配合 `limit`。
+ */
+export async function getRequestLogSummaryService(
+	repos: GatewayRepositories,
+	input: {
+		group_by?: string;
+		provider_ids?: string;
+		model_id?: string;
+		model_id_prefix?: string;
+		route_group?: string;
+		status?: string;
+		start?: string;
+		end?: string;
+		include_labels?: string;
+		limit?: string;
+		offset?: string;
+	}
+): Promise<AdminRequestLogSummaryOutput> {
+	const groupBy = parseSummaryGroupBy(input.group_by);
+	const providerIds = parseProviderIds(input.provider_ids);
+	const modelId = input.model_id?.trim() || undefined;
+	const modelIdPrefix = input.model_id_prefix?.trim() || undefined;
+	const routeGroup = input.route_group?.trim() || undefined;
+	const status = input.status?.trim() || undefined;
+	const start = parseIsoInstant(input.start, 'start');
+	const end = parseIsoInstant(input.end, 'end');
+	if (Date.parse(start) >= Date.parse(end)) throw badRequest('start must be earlier than end');
+	const filtered = !!(providerIds || modelId || modelIdPrefix || routeGroup || status);
+	if (!filtered && Date.parse(end) - Date.parse(start) > REQUEST_LOG_SUMMARY_UNFILTERED_MAX_DAYS * 86_400_000) {
+		throw badRequest(
+			`without provider_ids, model_id, model_id_prefix, route_group or status the range must not exceed ${REQUEST_LOG_SUMMARY_UNFILTERED_MAX_DAYS} days`
+		);
+	}
+	const includeLabels = ['1', 'true'].includes((input.include_labels ?? '').trim().toLowerCase());
+
+	const pageLimit = parseNonNegativeInt(input.limit, 'limit');
+	const offset = parseNonNegativeInt(input.offset, 'offset');
+	if (pageLimit !== undefined && (pageLimit < 1 || pageLimit > REQUEST_LOG_SUMMARY_MAX_PAGE_SIZE)) {
+		throw badRequest(`limit must be between 1 and ${REQUEST_LOG_SUMMARY_MAX_PAGE_SIZE}`);
+	}
+	if (offset !== undefined && pageLimit === undefined) throw badRequest('offset requires limit');
+	const paginated = pageLimit !== undefined;
+	const fetchLimit = (paginated ? pageLimit : REQUEST_LOG_SUMMARY_MAX_GROUPS) + 1;
+
+	const rows = await repos.requestLogs.getRequestLogSummary({
+		groupBy,
+		startDate: start,
+		endDate: end,
+		providerIds,
+		modelId,
+		modelIdPrefix,
+		routeGroup,
+		status,
+		includeLabels,
+		limit: fetchLimit,
+		offset: offset ?? 0,
+	});
+	const exceeded = rows.length >= fetchLimit;
+	if (exceeded && !paginated) {
+		throw badRequest(
+			`summary has more than ${REQUEST_LOG_SUMMARY_MAX_GROUPS} groups, narrow the filters, choose a coarser group_by, or paginate with limit/offset`
+		);
+	}
+	let groups = exceeded ? rows.slice(0, fetchLimit - 1) : rows;
+	if (!paginated && groupBy.length === 1 && groupBy[0] === 'provider' && providerIds) {
+		const byId = new Map(rows.map((row) => [row.provider_id, row]));
+		groups = providerIds.map((id) => byId.get(id) ?? { provider_id: id, ...zeroSummaryMetrics() });
+	}
+	return { start, end, group_by: groupBy.join(','), groups, has_more: paginated && exceeded };
 }
 
 const MAX_PROVIDER_IDS = 10;
@@ -249,6 +421,9 @@ export async function updateAdminSystemConfigService(repos: GatewayRepositories,
 	if (key === 'MASTER_KEY') {
 		throw badRequest('MASTER_KEY is removed; use Integration Keys');
 	}
+	if (key === MAINTENANCE_MODE_KEY) {
+		throw badRequest('MAINTENANCE_MODE is managed via PUT /api/admin/maintenance');
+	}
 	let value = body.value == null ? '' : String(body.value);
 	if (key === BILLING_CURRENCY_KEY) {
 		const parsed = tryParseGatewaySupportedBillingCurrencyInput(value);
@@ -256,6 +431,31 @@ export async function updateAdminSystemConfigService(repos: GatewayRepositories,
 			throw badRequest('BILLING_CURRENCY must be USD or CNY');
 		}
 		value = parsed;
+	}
+	if (key === MCP_OAUTH_AUTHORIZATION_SERVER_KEY) {
+		const normalized = normalizeMcpOAuthAuthorizationServer(value);
+		if (normalized === null) {
+			throw badRequest(
+				'MCP_OAUTH_AUTHORIZATION_SERVER must be an https origin (http allowed for localhost), or empty to disable'
+			);
+		}
+		value = normalized;
+	}
+	if (key === MCP_OAUTH_ISSUER_KEY) {
+		const normalized = normalizeMcpOAuthIssuer(value);
+		if (normalized === null) {
+			throw badRequest('MCP_OAUTH_ISSUER must be an https origin (http allowed for localhost), or empty to disable');
+		}
+		value = normalized;
+	}
+	if (key === MCP_OAUTH_CONSENT_URL_KEY) {
+		const normalized = normalizeMcpOAuthConsentUrl(value);
+		if (normalized === null) {
+			throw badRequest(
+				'MCP_OAUTH_CONSENT_URL must be an https URL without credentials or fragment (http allowed for localhost), or empty'
+			);
+		}
+		value = normalized;
 	}
 	if (key === ROUTE_STRATEGY_KEY) {
 		const normalized = value.trim().toLowerCase();
@@ -278,7 +478,9 @@ export async function updateAdminSystemConfigService(repos: GatewayRepositories,
 	if (key === 'STREAM_FIRST_EVENT_TIMEOUT_MS') {
 		const trimmed = value.trim();
 		if (trimmed && !/^\d+$/.test(trimmed)) {
-			throw badRequest('STREAM_FIRST_EVENT_TIMEOUT_MS must be a positive integer millisecond value or empty');
+			throw badRequest(
+				'STREAM_FIRST_EVENT_TIMEOUT_MS must be an integer millisecond value (0 disables) or empty (default 60000)'
+			);
 		}
 		value = trimmed;
 	}
@@ -473,7 +675,7 @@ export async function updateAdminSystemConfigService(repos: GatewayRepositories,
  */
 export async function getAdminStatsService(
 	repos: GatewayRepositories,
-	input?: { range?: string; startDate?: string; endDate?: string }
+	input?: { range?: string; startDate?: string; endDate?: string; preset?: string }
 ): Promise<AdminStatsOutput> {
 	const { startDate, endDate, granularity } = resolveStatsDateRange({
 		range: input?.range,
@@ -486,7 +688,9 @@ export async function getAdminStatsService(
 		businessTimeZone
 	);
 
+	const overviewWindow = dashboardOverviewWindow(startDate, endDate, businessTimeZone, input?.preset);
 	const [
+		overview,
 		keysCount,
 		accountsCount,
 		todayStats,
@@ -499,11 +703,12 @@ export async function getAdminStatsService(
 		userRows,
 		timeseries,
 	] = await Promise.all([
+		repos.requestLogs.getDashboardOverview(overviewWindow),
 		repos.apiKeys.getApiKeysCount(),
 		repos.users.getUsersCount(),
 		repos.requestLogs.getRequestStatsByRange({ startDate: dayStart, endDate: dayEndExclusive, endExclusive: true }),
-		repos.requestLogs.getRecentLogs(5),
-		repos.requestLogs.getRecentErrors(5),
+		repos.requestLogs.getRecentLogs(DASHBOARD_ACTIVITY_LIMIT),
+		repos.requestLogs.getRecentErrors(DASHBOARD_ACTIVITY_LIMIT),
 		repos.requestLogs.getRequestStatsByRange({ startDate, endDate }),
 		repos.requestLogs.getDistinctActiveUsersCount({ startDate, endDate }),
 		repos.requestLogs.getThroughputLastMinute(),
@@ -577,13 +782,13 @@ export async function getAdminStatsService(
 		errorRate: todayRequestsCount > 0 ? (todayStats.errorCount / todayRequestsCount) * 100 : 0,
 	};
 	const kpi = {
-		totalRequests: kpiStats.totalRequests,
-		successRate: kpiStats.totalRequests > 0 ? (kpiStats.successCount / kpiStats.totalRequests) * 100 : 0,
-		totalCost: kpiStats.chargedCost,
-		meteredCost: kpiStats.meteredCost,
-		standardCost: kpiStats.standardCost,
+		totalRequests: overview.current.requests,
+		successRate: overview.current.requests > 0 ? (overview.current.success / overview.current.requests) * 100 : 0,
+		totalCost: overview.current.charged,
+		meteredCost: overview.current.metered,
+		standardCost: overview.current.standard,
 		activeUsers,
-		errorRate: kpiStats.totalRequests > 0 ? (kpiStats.errorCount / kpiStats.totalRequests) * 100 : 0,
+		errorRate: overview.current.requests > 0 ? (overview.current.errors / overview.current.requests) * 100 : 0,
 		inputTokens: kpiStats.inputTokens,
 		outputTokens: kpiStats.outputTokens,
 		cacheReadTokens: kpiStats.cacheReadTokens,
@@ -595,6 +800,7 @@ export async function getAdminStatsService(
 	};
 
 	return {
+		operations: { ...overview, window: overviewWindow },
 		gateway: gatewayStats,
 		kpi,
 		modelDistribution,
@@ -851,6 +1057,7 @@ export async function getReliabilityAnalyticsService(
 			error_count: Number(r.error_count),
 			success_rate: requestCount > 0 ? (Number(r.success_count) / requestCount) * 100 : 0,
 			avg_latency_ms: r.avg_latency_ms != null ? Number(r.avg_latency_ms) : null,
+			...mapAnalyticsTtftFields(r),
 			avg_upstream_response_ms: r.avg_upstream_response_ms != null ? Number(r.avg_upstream_response_ms) : null,
 			failover_rate: Number(r.failover_rate ?? 0),
 			failover_request_count: Number(r.failover_request_count ?? 0),
@@ -870,6 +1077,7 @@ export async function getReliabilityAnalyticsService(
 			request_count: requestCount,
 			success_rate: requestCount > 0 ? (Number(r.success_count) / requestCount) * 100 : 0,
 			avg_latency_ms: r.avg_latency_ms != null ? Number(r.avg_latency_ms) : null,
+			...mapAnalyticsTtftFields(r),
 			avg_upstream_response_ms: r.avg_upstream_response_ms != null ? Number(r.avg_upstream_response_ms) : null,
 			failover_rate: Number(r.failover_rate ?? 0),
 			failover_request_count: Number(r.failover_request_count ?? 0),

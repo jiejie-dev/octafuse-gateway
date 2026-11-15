@@ -1,3 +1,4 @@
+import type { DashboardOverview, DashboardOverviewWindow } from '@octafuse/core';
 /**
  * Gateway Admin 与 Worker 代理 JSON 对齐的 TypeScript 类型（字段名与 API 一致）。
  * 行内英文注释便于与网关迁移、列名对照；业务含义以 octafuse 为准。
@@ -142,10 +143,12 @@ export interface GatewayProvider {
   name: string;
   /** 导入模板英文名、`__custom__`，或空字符串（尚未分类）。 */
   kind?: string;
-  /** 已保存类型的中英文展示名。自定义与未分类时省略。 */
+  /** 已保存类型的中、英、日、韩展示名。自定义与未分类时省略。 */
   kind_labels?: {
     en: string;
     zh: string;
+    ja?: string;
+    ko?: string;
   };
   /** 未设置 kind 时按预设 / Endpoint 推导；已设置 kind 时由模板决定。不单独写入 providers 表。 */
   vendor_key?: string;
@@ -163,7 +166,15 @@ export interface GatewayProvider {
   api_key?: string;
   /** `active` | `disabled` */
   status?: string;
-  description: string | null;
+  /** 运营备注。类型介绍见 `kind_descriptions`。 */
+  note: string | null;
+  /** 已保存类型的中、英、日、韩介绍。自定义、未分类或模板没有介绍时省略。 */
+  kind_descriptions?: {
+    en: string;
+    zh: string;
+    ja?: string;
+    ko?: string;
+  };
   created_at: string;
   has_pending_key?: boolean;
   /** `model_routes` 引用该 provider 的总数 */
@@ -172,6 +183,10 @@ export interface GatewayProvider {
   active_routes_count?: number;
   /** 当前 kind 是否有额度适配器。不落库。 */
   quota_supported?: boolean;
+  /** 与官方模板存在差异的字段数；仅在管理员手动「检查官方更新」后由前端合并，不来自列表接口，不落库。 */
+  official_update_count?: number;
+  /** `kind` 已不在官方模板中；同上，仅检查后由前端合并。 */
+  kind_orphaned?: boolean;
 }
 
 export interface GatewayModel {
@@ -190,9 +205,14 @@ export interface GatewayModel {
   output_modalities?: string | null;
   /** Model release date `YYYY-MM-DD` */
   released_at?: string | null;
+  /** Vendor retirement date `YYYY-MM-DD` from the static catalog (not stored in DB); null = still offered */
+  retired_at?: string | null;
   /** JSON array string from json_group_array(model_tags.tag) */
   tags: string;
-  description: string | null;
+  /** 运营备注。目录介绍见 `catalog_i18n`。 */
+  note: string | null;
+  /** 静态目录中、英、日、韩介绍。自建模型为 null。 */
+  catalog_i18n?: { en: string; zh: string; ja: string; ko: string } | null;
   metadata: string | null;
   /** 路由策略 JSON（`strategy` + `rules`）；null=回退全局 ROUTE_STRATEGY */
   route_policy?: string | null;
@@ -242,6 +262,11 @@ export interface GatewayRequestLog {
   id: string;
   user_id?: string | null;
   api_key_id: string | null;
+  /** 走 OAuth 访问令牌（MCP）的调用：令牌 id（此时 api_key_id 为空） */
+  oauth_access_token_id?: string | null;
+  /** 授权应用名；令牌记录被清理后缺省 */
+  oauth_access_token_name?: string | null;
+  oauth_access_token_client_id?: string | null;
   user_email: string | null;
   /** 用户所属外部系统；全局日志接口通过 user_id 关联 users。 */
   external_system?: string | null;
@@ -327,6 +352,7 @@ export interface SystemConfigRow {
 }
 
 export interface DashboardStats {
+  operations?: DashboardOverview & { window: DashboardOverviewWindow };
   gateway: {
     activeKeysCount: number;
     keysTotal: number;
@@ -517,6 +543,12 @@ export interface ProviderReliabilityRow extends AnalyticsRowCosts {
   error_count: number;
   success_rate: number;
   avg_latency_ms: number | null;
+  avg_first_reasoning_token_ms: number | null;
+  avg_first_token_ms: number | null;
+  avg_effective_ttft_ms: number | null;
+  avg_reasoning_phase_ms: number | null;
+  reasoning_ttft_rate: number;
+  content_ttft_rate: number;
   avg_upstream_response_ms: number | null;
   failover_rate: number;
   /** Requests with at least one failover; legacy failover_rate counts events per 100 requests. */
@@ -533,6 +565,12 @@ export interface ModelProviderRow extends AnalyticsRowCosts {
   request_count: number;
   success_rate: number;
   avg_latency_ms: number | null;
+  avg_first_reasoning_token_ms: number | null;
+  avg_first_token_ms: number | null;
+  avg_effective_ttft_ms: number | null;
+  avg_reasoning_phase_ms: number | null;
+  reasoning_ttft_rate: number;
+  content_ttft_rate: number;
   avg_upstream_response_ms: number | null;
   failover_rate: number;
   /** Requests with at least one failover; legacy failover_rate counts events per 100 requests. */
