@@ -1,3 +1,4 @@
+import { wakeCredits } from '../services/credit-delivery';
 import {
 	createMySqlStorageContext,
 	createPostgresStorageContext,
@@ -37,7 +38,9 @@ async function resolveNodeStorage(): Promise<StorageContext> {
 export function createNodeApp() {
 	return createProxyApp(async () => resolveNodeStorage(), {
 		beforeAll: (c, next) => {
-			c.env = { ...c.env, JWT_AUTH_CONFIG: process.env.JWT_AUTH_CONFIG };
+			c.env = { ...c.env, JWT_AUTH_CONFIG: process.env.JWT_AUTH_CONFIG,
+				AI_CREDIT_API_ORIGIN: process.env.AI_CREDIT_API_ORIGIN,
+				AI_CREDIT_GATEWAY_SECRET: process.env.AI_CREDIT_GATEWAY_SECRET };
 			return next();
 		},
 	});
@@ -119,6 +122,15 @@ export async function startNodeServer(port = Number(process.env.PORT ?? 8787)): 
 		console.error('[Gateway Proxy] uncaughtException', err);
 	});
 
+	if (process.env.AI_CREDIT_API_ORIGIN && process.env.AI_CREDIT_GATEWAY_SECRET) {
+		const storage = await resolveNodeStorage();
+		const recover = () => wakeCredits(storage.repositories.client, {
+			AI_CREDIT_API_ORIGIN: process.env.AI_CREDIT_API_ORIGIN,
+			AI_CREDIT_GATEWAY_SECRET: process.env.AI_CREDIT_GATEWAY_SECRET,
+		});
+		void recover();
+		setInterval(recover, 15_000).unref();
+	}
 	const app = createNodeApp();
 	const server = createAdaptorServer({ fetch: app.fetch });
 	const websocketServer = createNodeWebSocketServer();

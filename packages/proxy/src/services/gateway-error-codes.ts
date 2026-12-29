@@ -20,6 +20,8 @@ export const GatewayErrorCode = {
 	missingModel: 'gateway.missing_model',
 	modelNotFound: 'gateway.model_not_found',
 	budgetExceeded: 'gateway.budget_exceeded',
+	insufficientCredits: 'Felorx:InsufficientCredits',
+	creditUnavailable: 'gateway.credit_unavailable',
 	rateLimited: 'gateway.rate_limited',
 	authFailed: 'gateway.auth_failed',
 	authUnavailable: 'gateway.auth_unavailable',

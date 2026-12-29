@@ -213,7 +213,8 @@ export async function insertRequestUsageAndChargeTxPg(
 		chargedCost: number;
 		chargedFromWallet?: number;
 		audit: Omit<InsertUserBudgetAuditLogParams, 'id' | 'afterSpent' | 'deltaSpent'>;
-	}
+	},
+	creditPayload?: string
 ): Promise<void> {
 	const charged = roundGatewayMoney(params.chargedCost);
 	const fromWallet = roundGatewayMoney(params.chargedFromWallet ?? params.requestLog.chargedWalletCost ?? 0);
@@ -281,6 +282,11 @@ export async function insertRequestUsageAndChargeTxPg(
 			oauthAccessTokenId: params.requestLog.oauthAccessTokenId ?? null,
 			createdAt: now,
 		});
+		if (creditPayload) {
+			const enqueued = Date.now();
+			await tx.execute(sql`INSERT INTO credit_settlement_outbox (request_id, payload, created_ms, due_ms)
+				VALUES (${params.requestLog.id}, ${creditPayload}, ${enqueued}, ${enqueued})`);
+		}
 		if (params.requestLog.apiKeyId) {
 			await tx
 				.update(pgApiKeysTable)

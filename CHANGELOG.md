@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- JWT 用户在调用前预留积分，余额不足返回 402，积分服务不可用返回 503。网关沿用现有模型定价和用量日志，并为积分服务提供按请求编号和用户核对费用的内部接口。部署需配置同环境的 HTTPS 地址 `AI_CREDIT_API_ORIGIN` 和服务间密钥 `AI_CREDIT_GATEWAY_SECRET`。API Key 原有预算机制保持不变。
+- JWT 用量、预算和积分待结算事件在同一事务中提交。提交后异步投递到 API 的 `POST /internal/ai-credits/settle`，仅在收到相同请求编号的成功回执后删除事件。投递失败自动退避，多个实例通过数据库租约领取。Node 每 15 秒恢复到期事件，Workers 使用每分钟的定时触发器。
+- 升级前先为对应的 PostgreSQL、MySQL 或 D1 实例应用迁移 `0037_credit_settlement_outbox.sql`，并确保 API 已支持上述回调。仅允许受信服务访问两个内部接口。回滚时先停止新预留、排空在途结算，保留待投递表和请求日志供恢复。
+
 ## 2.20.0
 
 ### Minor Changes

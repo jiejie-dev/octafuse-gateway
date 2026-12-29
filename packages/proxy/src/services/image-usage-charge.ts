@@ -1,3 +1,4 @@
+import { creditLogId } from './credit-usage';
 /**
  * 图片计费：token 分项（text / image in / image out）或 per_image 按张 × 路由 factor。
  * 无有效目录价则不计费（legacy 仅 image 块须显式 `image_billing_mode: per_image`）。
@@ -694,7 +695,7 @@ export async function recordImageUsage(params: RecordImageUsageParams): Promise<
 	const meteredCost = errorWithoutCharge ? 0 : costs.meteredCost;
 	const standardCost = errorWithoutCharge ? 0 : costs.standardCost;
 	const shouldChargeBudget = !errorWithoutCharge && chargedCost > 0;
-	const id = crypto.randomUUID();
+	const id = creditLogId(params.repos);
 	const userSnapshot = shouldChargeBudget
 		? await getUserBudgetSnapshot(params.repos, params.userId)
 		: null;

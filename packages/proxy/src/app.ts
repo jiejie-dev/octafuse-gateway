@@ -1,3 +1,4 @@
+import { readCreditUsage } from './services/credit-usage';
 import type { D1Database } from '@cloudflare/workers-types';
 import type { GatewayRepositories, StorageContext } from '@octafuse/core';
 import { Hono } from 'hono';
@@ -70,6 +71,8 @@ import type { ElevenLabsRealtimeNodeDispatch } from './services/egress/elevenlab
 export type GatewayBindings = {
 	/** Optional JSON external access-token verification policy. */
 	JWT_AUTH_CONFIG?: string;
+	AI_CREDIT_API_ORIGIN?: string;
+	AI_CREDIT_GATEWAY_SECRET?: string;
 	DB?: D1Database;
 	/** 可选；仅允许 `d1` 或省略。 */
 	DATABASE_DRIVER?: string;
@@ -123,7 +126,7 @@ export function createProxyApp(resolveStorage: StorageResolver, options?: ProxyA
 			origin: '*',
 			allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
 			allowHeaders: ['Content-Type', 'Authorization', 'Accept', 'language', 'X-DashScope-SSE', 'X-DashScope-Async', 'MCP-Protocol-Version', 'Mcp-Session-Id', 'xi-api-key'],
-			exposeHeaders: ['X-OctaFuse-Request-Id', 'X-OctaFuse-Error-Code', 'Mcp-Session-Id', 'WWW-Authenticate'],
+			exposeHeaders: ['X-AI-Credit-Balance', 'X-OctaFuse-Request-Id', 'X-OctaFuse-Error-Code', 'Mcp-Session-Id', 'WWW-Authenticate'],
 		}),
 	);
 
@@ -163,6 +166,7 @@ export function createProxyApp(resolveStorage: StorageResolver, options?: ProxyA
 	// 维护模式：在鉴权与任何记账之前拒绝推理请求（放行只读与探活路径）。
 	app.use('*', maintenanceGuard);
 
+	app.post('/internal/ai-credits/usage', readCreditUsage);
 	app.route('/health', healthRoutes);
 	app.route('/v1/chat/completions', chatRoutes);
 	app.route('/v1/responses', responsesRoutes);

@@ -1,13 +1,17 @@
+import { scheduleBackgroundWork } from '../runtime/schedule-background-work';
+import { wakeCredits } from '../services/credit-delivery';
+import { scopeCreditUsage } from '../services/credit-usage';
 /**
  * 用户鉴权：兼容 API Key，以及可选的 Authorization Bearer JWT。
  * 预算在「大部分路由」上于此拦截；`/v1/chat/completions` 等在具体路由内结合模型 free 通道再判断。
  */
+import { adjustCredits, refundCredits } from '../services/ai-credits';
 import { createMiddleware } from 'hono/factory';
 import { authenticateApiKey } from '../services/api-key-auth';
 import { authenticateJwt, JwtAuthError } from '../services/jwt-auth';
 import type { Env } from '../app';
 import { GatewayErrorCode } from '../services/gateway-error-codes';
-import { gatewayErrorJson } from '../services/gateway-error-response';
+import { gatewayErrorJson, gatewayNestedErrorResponse } from '../services/gateway-error-response';
 import type { ApiKeyRateLimit } from '@octafuse/core';
 import { isRealtimeUpgradePath, parseDashScopeRealtimeAuthProtocol } from '@octafuse/core/realtime-protocol';
 import {
@@ -274,5 +278,35 @@ export const requireApiKey = createMiddleware<Env>(async (c, next) => {
     userRateLimit: authResult.userRateLimit,
     ingressHost,
   });
-  await next();
+  // Read-only account/model discovery and task polling remain available at zero.
+  if (!isJwt || (c.req.method !== 'POST' && c.req.header('Upgrade')?.toLowerCase() !== 'websocket')) {
+    await next();
+    return;
+  }
+  const requestId = crypto.randomUUID();
+  const debit = await adjustCredits(c.env, key, requestId, 'spend', authResult.userId);
+  if (debit === 'insufficient') {
+    return gatewayNestedErrorResponse({
+      status: 402, code: GatewayErrorCode.insufficientCredits,
+      error: { type: 'insufficient_quota', message: 'Not enough credits' },
+    });
+  }
+  if (debit == null || typeof debit === 'string') {
+    if (debit === 'unknown') await refundCredits(c.env, key, requestId);
+    return gatewayErrorJson(c, {
+      status: 503, code: GatewayErrorCode.creditUnavailable, message: 'Credit service unavailable',
+    });
+  }
+  const billing = { AI_CREDIT_API_ORIGIN: c.env.AI_CREDIT_API_ORIGIN, AI_CREDIT_GATEWAY_SECRET: c.env.AI_CREDIT_GATEWAY_SECRET };
+  c.set('repositories', scopeCreditUsage(repos, requestId, debit.holdId, async () => {
+    scheduleBackgroundWork(c, wakeCredits(repos.client, billing));
+  }));
+  let accepted = false;
+  try {
+    await next();
+    accepted = c.res.ok || c.res.status === 101;
+    if (c.res.ok) c.header('X-AI-Credit-Balance', String(debit.balance));
+  } finally {
+    if (!accepted) await refundCredits(c.env, key, requestId);
+  }
 });

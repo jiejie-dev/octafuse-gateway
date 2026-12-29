@@ -195,7 +195,8 @@ export async function insertRequestUsageAndChargeTxD1(
 		chargedCost: number;
 		chargedFromWallet?: number;
 		audit: Omit<InsertUserBudgetAuditLogParams, 'id' | 'afterSpent' | 'deltaSpent'>;
-	}
+	},
+	creditPayload?: string
 ): Promise<void> {
 	const charged = roundGatewayMoney(params.chargedCost);
 	const fromWallet = roundGatewayMoney(params.chargedFromWallet ?? params.requestLog.chargedWalletCost ?? 0);
@@ -205,6 +206,12 @@ export async function insertRequestUsageAndChargeTxD1(
 	const statements: D1PreparedStatement[] = [
 		buildInsertRequestLogStatement(client.raw, requestLog),
 	];
+	if (creditPayload) {
+		const enqueued = Date.now();
+		statements.push(client.raw.prepare(
+			'INSERT INTO credit_settlement_outbox (request_id, payload, created_ms, due_ms) VALUES (?, ?, ?, ?)'
+		).bind(requestLog.id, creditPayload, enqueued, enqueued));
+	}
 	if (requestLog.apiKeyId) {
 		statements.push(
 			client.raw

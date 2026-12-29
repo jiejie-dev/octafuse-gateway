@@ -177,6 +177,39 @@ describe('JWT through the shared gateway middleware', () => {
 		const sdkHeader = await api.request('/v1/messages', { headers: { 'x-api-key': jwt } }, { JWT_AUTH_CONFIG: config });
 		assert.equal(sdkHeader.status, 401);
 	});
+	it('charges JWT calls before dispatch, fails closed and refunds rejected requests', async (t) => {
+		const env = { JWT_AUTH_CONFIG: config, AI_CREDIT_API_ORIGIN: 'https://billing.example', AI_CREDIT_GATEWAY_SECRET: 'x'.repeat(32) };
+		const request = { method: 'POST', headers: { Authorization: `Bearer ${await token()}` } };
+		const api = app(fixture().repos);
+		const path = '/v1/chat/completions';
+		assert.equal((await api.request(path, request, { JWT_AUTH_CONFIG: config })).status, 503);
+		const calls: string[] = [];
+		let empty = true;
+		let lost = false;
+		t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+			assert.equal(init.redirect, 'error');
+			const body = JSON.parse(String(init.body));
+			calls.push(url.split('/').pop() + ':' + body.referenceId);
+			if (lost && url.endsWith('/spend')) throw new Error('lost acknowledgement');
+			return empty ? Response.json({ error: { code: 'Felorx:InsufficientCredits' } }, { status: 403 })
+				: Response.json({ balance: 0, ledgerEntry: { type: 'AiHold', id: crypto.randomUUID() } });
+		});
+		assert.equal((await api.request(path, request, env)).status, 402);
+		empty = false;
+		const success = await api.request(path, request, env);
+		assert.equal(success.status, 200);
+		assert.equal(success.headers.get('X-AI-Credit-Balance'), '0');
+		const rejected = new Hono<Env>();
+		rejected.use('*', async (c, next) => { c.set('repositories', fixture().repos); await next(); });
+		rejected.use('*', requireApiKey);
+		rejected.post(path, c => c.json({}, 400));
+		assert.equal((await rejected.request(path, request, env)).status, 400);
+		assert.equal(calls.length, 4);
+		assert.equal(calls[3], calls[2].replace('spend:', 'refund:'));
+		lost = true;
+		assert.equal((await api.request(path, request, env)).status, 503);
+		assert.equal(calls[5], calls[4].replace('spend:', 'refund:'));
+	});
 	it('retains budget enforcement and key/user rate limits', async () => {
 		const f = fixture();
 		f.row.budget_max = 0; f.row.wallet_granted = 0;

@@ -1,3 +1,4 @@
+import { creditLogId } from './credit-usage';
 /**
  * Ingress 公共流水线：鉴权上下文之后的模型解析、预算、选路、策略、熔断、failover 与异步记账。
  * 各端点只提供协议相关的 parse / dispatch，以及 accounting.describeOutcome（解读口径 + 脱敏）。
@@ -9,7 +10,6 @@ import type { Env } from '../app';
 import type { ApiKeyContext } from '../middleware/auth';
 import { scheduleBackgroundWork } from '../runtime/schedule-background-work';
 import {
-	allocateRequestLogId,
 	buildAccountingEvent,
 	createDirectFlushAccountingSink,
 	defaultHasUsage,
@@ -325,7 +325,7 @@ export async function runProxyPipeline<TBody>(
 	});
 	if (circuitBlocked) return circuitBlocked;
 
-	const requestLogId = allocateRequestLogId();
+	const requestLogId = creditLogId(repos);
 	const streamTimeouts = resolveStreamTimeouts(c.env);
 	const failoverOptions = {
 		...(await buildProxyFailoverOptions({

@@ -1,3 +1,5 @@
+import { BILLING_CURRENCY_KEY, normalizeBillingCurrencyCode } from '../lib/billing-currency';
+import { roundGatewayMoney } from '../lib/money-precision';
 import type { D1Database } from '@cloudflare/workers-types';
 import type { CreateUserWithKeyParams } from '../db/user-with-key-types';
 import type { InsertUserBudgetAuditLogParams } from '../db/user-budget-audit-params';
@@ -159,15 +161,31 @@ export async function insertRequestUsageAndChargeTx(
 	}
 ): Promise<void> {
 	const client = resolveDatabaseClient(storage);
-	if (client.driver === 'd1') {
-		await insertRequestUsageAndChargeTxD1(client, params);
-		return;
+	const delivery = 'creditDelivery' in storage ? storage.creditDelivery : undefined;
+	let payload: string | undefined;
+	if (delivery) {
+		const log = params.requestLog;
+		if (delivery.id !== log.id || log.userId !== params.userId || !Number.isFinite(log.chargedCost) || log.chargedCost < 0)
+			throw new Error('Invalid credit accounting event');
+		const currency = normalizeBillingCurrencyCode(await getSystemConfigValue(client, BILLING_CURRENCY_KEY));
+		payload = JSON.stringify({
+			holdId: delivery.holdId, userId: params.userId,
+			usage: {
+				id: log.id, status: log.status, currency, model: log.modelId,
+				cost: log.status === 'error' ? 0 : roundGatewayMoney(log.chargedCost),
+				input: log.inputTokens, output: log.outputTokens,
+				cacheRead: log.cacheReadTokens, cacheWrite: log.cacheWriteTokens,
+			},
+		});
 	}
-	if (client.driver === 'mysql') {
-		await insertRequestUsageAndChargeTxMy(client, params);
-		return;
+	if (client.driver === 'd1') await insertRequestUsageAndChargeTxD1(client, params, payload);
+	else if (client.driver === 'mysql') await insertRequestUsageAndChargeTxMy(client, params, payload);
+	else await insertRequestUsageAndChargeTxPg(client, params, payload);
+	// An unsuccessful wake must never replay a committed budget transaction.
+	if (delivery) {
+		try { await delivery.committed(); }
+		catch { console.warn('[Credits] committed delivery deferred'); }
 	}
-	await insertRequestUsageAndChargeTxPg(client, params);
 }
 
 /** 原子写入预算转换结果并插入审计（Admin budget transition）。 */

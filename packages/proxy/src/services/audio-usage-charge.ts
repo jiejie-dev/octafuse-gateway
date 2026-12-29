@@ -1,3 +1,4 @@
+import { creditLogId } from './credit-usage';
 /**
  * 音频转写计费：
  * - `per_second`：duration × price_per_second × 路由 factor（whisper）
@@ -712,7 +713,7 @@ export async function recordAudioUsage(params: RecordAudioUsageParams): Promise<
 	const meteredCost = params.status === 'error' ? 0 : costs.meteredCost;
 	const standardCost = params.status === 'error' ? 0 : costs.standardCost;
 	const shouldChargeBudget = params.status !== 'error' && chargedCost > 0;
-	const id = crypto.randomUUID();
+	const id = creditLogId(params.repos);
 	const userSnapshot = shouldChargeBudget
 		? await getUserBudgetSnapshot(params.repos, params.userId)
 		: null;

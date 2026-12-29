@@ -1,3 +1,4 @@
+import { creditLogId } from './credit-usage';
 /**
  * 固定单价工具调用记账：写入 request log（三账本）并原子增加 budget_spent（仅 charged）。
  */
@@ -108,7 +109,7 @@ export async function chargeToolUsage(params: ChargeToolUsageParams): Promise<{ 
 		},
 	});
 
-	const id = crypto.randomUUID();
+	const id = creditLogId(params.repos);
 	const userSnapshot = shouldChargeBudget ? await getUserBudgetSnapshot(params.repos, params.userId) : null;
 	const beforeSpent = userSnapshot?.budgetSpent ?? 0;
 	const split = splitChargeFromBudgetSnapshot(userSnapshot, chargedCost);

@@ -22,6 +22,8 @@ export type ApiKeysRepositoryHandle = ApiKeysRepository & Partial<ApiKeysD1State
 export type RequestLogsRepositoryHandle = RequestLogsRepository & Partial<RequestLogsD1Statements>;
 
 export interface GatewayRepositories {
+	/** Only present on a request scoped to a confirmed external wallet hold. */
+	readonly creditDelivery?: { id: string; holdId: string; committed: () => Promise<void> };
 	readonly client: GatewayDatabaseClient;
 	readonly users: UsersRepository;
 	readonly apiKeys: ApiKeysRepositoryHandle;

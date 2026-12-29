@@ -1,3 +1,4 @@
+import { creditLogId } from './credit-usage';
 /**
  * v1 代理路由共用的 user+model 熔断：请求前短路 + 上游触发写入 + 成功清零 + 短路请求记账。
  */
@@ -15,7 +16,6 @@ import {
 	recordUserModelCircuitTrigger,
 } from './user-model-circuit-breaker';
 import type { GatewayCircuitAlertEvent } from './circuit-alert-types';
-import { allocateRequestLogId } from './accounting';
 import { withGatewayRequestIdHeader } from './gateway-error-response';
 import { recordUsage } from './usage-tracker';
 import type { RequestTimingCollector } from './request-timing';
@@ -63,7 +63,7 @@ export function maybeBlockUserModelCircuit(
 		return null;
 	}
 	const latencyMs = Date.now() - ctx.startMs;
-	const requestLogId = allocateRequestLogId();
+	const requestLogId = creditLogId(repos);
 	ctx.timing?.markGatewayComplete();
 	scheduleBackgroundWork(
 		c,
